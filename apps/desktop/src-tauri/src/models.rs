@@ -119,7 +119,8 @@ pub fn status(manifest: &Manifest, root: &Path) -> StatusReport {
                 done += 1;
             }
         }
-        if c.required && done < c.files.len() {
+        let mocked = mock_big_cache() && c.size_bytes >= MOCK_BIG_THRESHOLD;
+        if c.required && done < c.files.len() && !mocked {
             ready = false;
         }
         present_total += present;
@@ -131,7 +132,7 @@ pub fn status(manifest: &Manifest, root: &Path) -> StatusReport {
             present_bytes: present,
             files_done: done,
             files_total: c.files.len(),
-            ready: done == c.files.len() && !c.files.is_empty(),
+            ready: mocked || (done == c.files.len() && !c.files.is_empty()),
         });
     }
 
@@ -235,7 +236,11 @@ where
         let c = manifest
             .component(id)
             .ok_or_else(|| format!("unknown component: {id}"))?;
+        let mocked = mock_big_cache() && c.size_bytes >= MOCK_BIG_THRESHOLD;
         for f in &c.files {
+            if mocked {
+                continue;
+            }
             if options.should_refetch(f) || !file_complete(root, f) {
                 files.push((c.id.clone(), f.clone()));
             }
@@ -284,10 +289,32 @@ where
             if have > 0 {
                 req = req.header(reqwest::header::RANGE, format!("bytes={have}-"));
             }
-            let resp = req.send().await.map_err(|e| format!("GET {}: {e}", file.path))?;
-            let resp = resp
-                .error_for_status()
-                .map_err(|e| format!("HTTP {}: {e}", file.path))?;
+            let resp = match tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, req.send()).await {
+                Err(_) => {
+                    if attempt >= max_attempts {
+                        return Err(format!("timeout waiting for headers: {}", file.path));
+                    }
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    if attempt >= max_attempts {
+                        return Err(format!("GET {}: {e}", file.path));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+                Ok(Ok(r)) => r,
+            };
+            let resp = match resp.error_for_status() {
+                Ok(r) => r,
+                Err(e) => {
+                    if attempt >= max_attempts {
+                        return Err(format!("HTTP {}: {e}", file.path));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
 
             let mut out = tokio::fs::OpenOptions::new()
                 .create(true)
@@ -422,9 +449,23 @@ where
 /// treated as cacheable — re-downloading 39 GB on each iteration is pointless.
 pub const SMALL_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// Bring-up switch: when `LOCAVATAR_MOCK_BIG_CACHE=1`, components at or above
+/// `MOCK_BIG_THRESHOLD` are reported as present without touching the network.
+/// Only the small files are then really fetched, which keeps the download /
+/// verify / rename path exercised without moving tens of gigabytes.
+pub const MOCK_BIG_THRESHOLD: u64 = 1 << 30;
+
+pub fn mock_big_cache() -> bool {
+    matches!(std::env::var("LOCAVATAR_MOCK_BIG_CACHE").as_deref(), Ok("1"))
+}
+
 /// Abort a transfer when no chunk arrives for this long; the partial file is
 /// kept and the next attempt resumes with a Range request.
 pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Upper bound for receiving response headers; a proxy can accept the TCP
+/// connection and then never answer, which would otherwise hang forever.
+pub const RESPONSE_HEADER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {

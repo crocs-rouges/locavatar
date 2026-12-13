@@ -192,12 +192,17 @@ export function App() {
     if (!isTauriEnv() || autoStarted.current) return;
     if (!platform || !modelRoot || online) return;
     autoStarted.current = true;
-    void startBackend({
-      engine_path: launcher.enginePath,
-      model_root: modelRoot,
-      image_path: launcher.imagePath,
-      work_dir: launcher.workDir,
-    })
+    void getDefaultPaths()
+      .then((defaults) =>
+        startBackend({
+          engine_path: defaults?.engine_path ?? launcher.enginePath,
+          model_root: modelRoot,
+          // Absolute paths: the raw defaults are relative to the repo root and
+          // do not resolve once the app runs from another working directory.
+          image_path: defaults?.image_path ?? launcher.imagePath,
+          work_dir: defaults?.work_dir ?? launcher.workDir,
+        }),
+      )
       .then((st) => setEndpoint(st.endpoint))
       .catch(() => {
         autoStarted.current = false;

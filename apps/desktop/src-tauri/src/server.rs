@@ -167,13 +167,15 @@ impl NativeEngineState {
         let moss_dir = self.paths.model_root.join("tts").join("moss-tts-nano-onnx");
         let voices_dir = self.paths.work_dir.join("voices");
         self.log("Loading MOSS-TTS-Nano ONNX...").await;
-        let tts = MossTts::load(&moss_dir, &voices_dir)?;
+        let tts = MossTts::load(&moss_dir, &voices_dir)
+            .map_err(|e| format!("{e} (moss_dir={})", moss_dir.display()))?;
         *self.current_voice.write().await = tts.default_voice.clone();
         *self.tts.lock().await = Some(tts);
 
         let asr_dir = self.paths.model_root.join("asr").join("sensevoice-small-int8");
         self.log("Loading SenseVoice ASR ONNX...").await;
-        let asr = SenseVoiceAsr::load(&asr_dir)?;
+        let asr = SenseVoiceAsr::load(&asr_dir)
+            .map_err(|e| format!("{e} (asr_dir={})", asr_dir.display()))?;
         *self.asr.lock().await = Some(asr);
 
         *self.phase.write().await = "ready".to_string();
