@@ -1,16 +1,17 @@
 #include "api/vidu_native_media.h"
 
+#include "platform/platform.h"
+
 #include <array>
 #include <cerrno>
 #include <cmath>
-#include <fcntl.h>
-#include <fstream>
-#include <spawn.h>
-#include <system_error>
-#include <sys/wait.h>
-#include <unistd.h>
 
-extern char** environ;
+#include <fstream>
+
+#include <system_error>
+
+
+
 
 namespace vidu::media {
 namespace {
@@ -136,27 +137,7 @@ void write(const std::filesystem::path& path, const std::string& contents) {
 }
 
 void run(std::vector<std::string> args, const std::filesystem::path& input, const std::filesystem::path& output) {
-    const auto check = [&](int code) {
-        if (code) throw std::system_error(code, std::generic_category(), args.front());
-    };
-    posix_spawn_file_actions_t actions;
-    check(posix_spawn_file_actions_init(&actions));
-    struct Cleanup {
-        posix_spawn_file_actions_t* value;
-        ~Cleanup() { posix_spawn_file_actions_destroy(value); }
-    } cleanup{&actions};
-    check(posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, input.empty() ? "/dev/null" : input.c_str(), O_RDONLY, 0));
-    if (!output.empty()) check(posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600));
-    std::vector<char*> argv;
-    for (auto& arg : args) argv.push_back(arg.data());
-    argv.push_back(nullptr);
-    pid_t child;
-    check(posix_spawnp(&child, argv[0], &actions, nullptr, argv.data(), environ));
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0) {
-        if (errno != EINTR) check(errno);
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status)) throw std::runtime_error(args.front() + " failed");
+    vidu::platform::run_process(args, input, output);
 }
 
 std::pair<int, int> image_size(const std::filesystem::path& path, const Scratch& scratch) {
