@@ -72,3 +72,24 @@ curl http://127.0.0.1:8894/status
 dir $env:LOCALAPPDATA\LocAvatar
 dir $env:APPDATA\LocAvatar\models
 ```
+
+## 进展（2026-12-13 首轮）
+
+| 检查点 | 状态 | 证据 |
+|---|---|---|
+| C1 应用启动 | ✅ | `npx tauri build` 产物启动，窗口出现（`cargo build` 直编会加载 devUrl，必须走 Tauri CLI） |
+| C2 启动自检 | ✅ | 首启卡片列出 3 个组件 / 42.58 GB，与 manifest 一致 |
+| C3 模型供给 | ⚠️ 部分 | 小文件走 app 下载器并通过 SHA-256（cargo test 2/2）；大文件用 curl 预置（1.01 GB 语音栈落地） |
+| C4 后端就绪 | ✅ | 无 `vidu_generate` 时 `/status` 返回 `phase=ready`，加载 10 个 MOSS 音色 |
+| C5 视频显示 | ⚠️ 部分 | WS 持续推送二进制帧且校验和变化；画布显示的仍是静态 poster |
+| C6 打包复验 | ⏳ 未做 | 需要 `npx tauri build` 出 NSIS/MSI 后安装复验 |
+
+### 阻塞与结论
+
+1. **HTTP/2 会挂死**：reqwest 默认协商 h2，经代理时连 `docs` 都会 0 字节卡住。
+   改 `http1_only()` 后立刻恢复（实测 460–680 KB/s）。镜像 `hf-mirror.com` 反而更慢（70 KB/s）。
+2. **CDN 会静默断流**：必须同时有「响应头 60s 超时」和「分块 30s 空闲超时」，两者都要能续传，否则进程永久挂起。
+3. **旧 modelRoot 会污染启动**：`localStorage` 里残留 `E:\__test\LocAvatar\models\avatar-mini-int4`，
+   导致后端去找不存在的 TTS 目录。启动前需要校验或清空。
+4. **RDP 会话没有麦克风**：前端 `getUserMedia` 失败（`Requested device not found`），
+   不会建立会话，所以画布停在 poster。要在无麦克风环境演示画面，需要一条「仅预览」通路。
