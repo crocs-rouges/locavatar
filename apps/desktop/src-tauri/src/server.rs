@@ -584,48 +584,80 @@ struct WsControlMsg {
 /// Synthetic RGB frame used when the native video engine is unavailable.
 /// It keeps the transport and the canvas rendering path identical to a real
 /// frame, so the UI can be exercised end-to-end without vidu_generate.
-/// Full-bleed base image for the synthetic stream: the portrait is scaled to
-/// cover the output resolution so the mock looks like a real shot rather than a
-/// small stamp. Falls back to a gradient when no portrait is available.
-fn mock_base(width: u32, height: u32, portrait: Option<&[u8]>) -> Vec<u8> {
-    let (w, h) = (width as usize, height as usize);
+/// Source image for the synthetic stream. It is rendered slightly larger than
+/// the output so every frame can be cropped from a slowly drifting window,
+/// which reads as camera/head movement instead of a frozen photo.
+struct MockSource {
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+}
+
+const MOCK_OVERSCAN: f32 = 1.08;
+
+fn mock_source(width: u32, height: u32, portrait: Option<&[u8]>) -> MockSource {
+    let sw = ((width as f32) * MOCK_OVERSCAN).ceil() as u32;
+    let sh = ((height as f32) * MOCK_OVERSCAN).ceil() as u32;
     if let Some(bytes) = portrait {
         if let Ok(img) = image::load_from_memory(bytes) {
-            let fitted = img.resize_to_fill(width, height, image::imageops::FilterType::Triangle);
+            let fitted = img.resize_to_fill(sw, sh, image::imageops::FilterType::Triangle);
             let rgb = fitted.to_rgb8();
-            if rgb.len() == w * h * 3 {
-                return rgb.into_raw();
+            if rgb.len() == (sw as usize) * (sh as usize) * 3 {
+                return MockSource {
+                    width: sw as usize,
+                    height: sh as usize,
+                    rgb: rgb.into_raw(),
+                };
             }
         }
     }
-    let mut rgb = vec![0u8; w * h * 3];
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) * 3;
-            let fx = x as f32 / w as f32;
-            let fy = y as f32 / h as f32;
+    let mut rgb = vec![0u8; (sw as usize) * (sh as usize) * 3];
+    for y in 0..sh as usize {
+        for x in 0..sw as usize {
+            let i = (y * sw as usize + x) * 3;
+            let fx = x as f32 / sw as f32;
+            let fy = y as f32 / sh as f32;
             rgb[i] = (60.0 + fx * 120.0) as u8;
             rgb[i + 1] = (70.0 + (1.0 - fy) * 90.0) as u8;
             rgb[i + 2] = (170.0 + fx * 60.0) as u8;
         }
     }
-    rgb
+    MockSource {
+        width: sw as usize,
+        height: sh as usize,
+        rgb,
+    }
 }
 
-/// Cheap per-frame animation on top of the base: a soft horizontal band that
-/// travels down the image, so motion is visible without re-encoding video.
-fn mock_animate(base: &[u8], width: u32, height: u32, tick: usize) -> Vec<u8> {
-    let h = height as usize;
-    let band = (tick % 240) as f32 / 240.0;
+/// Crop a drifting window out of the source and add a soft travelling highlight.
+fn mock_frame(src: &MockSource, width: u32, height: u32, tick: usize) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let span_x = src.width.saturating_sub(w) as f32;
+    let span_y = src.height.saturating_sub(h) as f32;
+    let phase = tick as f32 * 0.035;
+    let ox = (span_x * 0.5 + (phase.sin() * span_x * 0.45)).clamp(0.0, span_x) as usize;
+    let oy = (span_y * 0.5 + (phase.cos() * span_y * 0.45)).clamp(0.0, span_y) as usize;
+
+    let mut out = vec![0u8; w * h * 3];
+    for y in 0..h {
+        let sy = (oy + y).min(src.height - 1);
+        let src_row = sy * src.width * 3 + ox * 3;
+        let dst_row = y * w * 3;
+        let len = w * 3;
+        out[dst_row..dst_row + len]
+            .copy_from_slice(&src.rgb[src_row..src_row + len]);
+    }
+
+    // Soft band so motion stays visible even when the drift is near its extremes.
+    let band = (tick as f32 * 0.06).sin() * 0.5 + 0.5;
     let center = band * h as f32;
-    let mut out = base.to_vec();
     let mut y = 0usize;
     while y < h {
         let d = (y as f32 - center).abs();
-        if d < 140.0 {
-            let gain = 1.0 + 0.10 * (1.0 - d / 140.0);
-            let row = y * width as usize * 3;
-            for px in 0..width as usize {
+        if d < 160.0 {
+            let gain = 1.0 + 0.06 * (1.0 - d / 160.0);
+            let row = y * w * 3;
+            for px in 0..w {
                 let i = row + px * 3;
                 for c in 0..3 {
                     out[i + c] = ((out[i + c] as f32) * gain).min(255.0) as u8;
@@ -683,7 +715,7 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
 
     let idle_task = tokio::spawn(async move {
         let mut idx = 0usize;
-        let mut cached: Option<(u32, u32, Vec<u8>)> = None;
+        let mut cached: Option<(u32, u32, MockSource)> = None;
         let mut interval = tokio::time::interval(std::time::Duration::from_micros(1_000_000 / FPS));
         while !stop_idle.load(Ordering::Relaxed) {
             interval.tick().await;
@@ -718,10 +750,10 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                         .map(|(w, h, _)| *w != mw || *h != mh)
                         .unwrap_or(true);
                     if needs_build {
-                        cached = Some((mw, mh, mock_base(mw, mh, portrait_bytes.as_deref())));
+                        cached = Some((mw, mh, mock_source(mw, mh, portrait_bytes.as_deref())));
                     }
-                    let base = &cached.as_ref().expect("mock base").2;
-                    let rgb = mock_animate(base, mw, mh, idx);
+                    let src = &cached.as_ref().expect("mock source").2;
+                    let rgb = mock_frame(src, mw, mh, idx);
                     let pcm = vec![0u8; 8000];
                     let pkt = pack_av_frame(mw, mh, &rgb, &pcm);
                     if tx_idle.send(Message::Binary(pkt)).await.is_err() {
@@ -851,12 +883,12 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                                     if mw > 0 && mh > 0 {
                                         let portrait =
                                             std::fs::read(st.portrait_png.read().await.clone()).ok();
-                                        let base = mock_base(mw, mh, portrait.as_deref());
+                                        let base = mock_source(mw, mh, portrait.as_deref());
                                         let frames =
                                             ((dur * FPS as f64) as usize).max(1);
                                         let per = (pcm_bytes.len() / frames).max(2);
                                         for i in 0..frames {
-                                            let rgb = mock_animate(&base, mw, mh, i);
+                                            let rgb = mock_frame(&base, mw, mh, i * 2);
                                             let p0 = i * per;
                                             let p1 = ((i + 1) * per).min(pcm_bytes.len());
                                             let pkt = pack_av_frame(mw, mh, &rgb, &pcm_bytes[p0..p1]);
