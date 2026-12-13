@@ -3,12 +3,14 @@ import { Download, Loader2, X } from "lucide-react";
 import { Locale } from "../lib/i18n";
 import {
   getModelStatus,
+  getPlatformInfo,
   isTauriEnv,
   onModelProgress,
   onModelsFinished,
   startModelDownload,
   type ModelProgress,
   type ModelStatusReport,
+  type PlatformInfo,
 } from "../lib/platform";
 
 const GB = 1e9;
@@ -37,6 +39,7 @@ export function StartupGate({
 }) {
   const zh = locale === "zh";
   const [status, setStatus] = useState<ModelStatusReport | null>(null);
+  const [platform, setPlatform] = useState<PlatformInfo | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<ModelProgress | null>(null);
@@ -56,6 +59,7 @@ export function StartupGate({
       return;
     }
     void refresh();
+    void getPlatformInfo().then(setPlatform);
     let stopProgress: (() => void) | undefined;
     let stopFinished: (() => void) | undefined;
     void onModelProgress((p) => setProgress(p)).then((fn) => {
@@ -80,6 +84,13 @@ export function StartupGate({
     progress && progress.total_bytes > 0
       ? Math.min(100, (progress.downloaded_bytes / progress.total_bytes) * 100)
       : 0;
+
+  const firstRun = (status?.present_bytes ?? 0) === 0;
+  const diskFree = platform?.disk_free_bytes ?? 0;
+  const diskOk = diskFree === 0 || diskFree >= missingBytes;
+  const hardwareText = platform
+    ? `${platform.gpu_summary || "GPU ?"} · ${gb(diskFree)} ${zh ? "可用" : "free"}`
+    : "…";
 
   const begin = async () => {
     if (!status) return;
@@ -122,6 +133,40 @@ export function StartupGate({
           >
             <X size={14} />
           </button>
+        </div>
+
+        <div className="startup-list">
+          <div className="startup-row">
+            <span className={`startup-dot ${firstRun ? "is-missing" : "is-ready"}`} />
+            <span className="startup-row-name">{zh ? "初始化" : "Initialisation"}</span>
+            <span className="startup-row-size">
+              {firstRun
+                ? zh
+                  ? "首次运行"
+                  : "First run"
+                : zh
+                  ? "已配置"
+                  : "Configured"}
+            </span>
+          </div>
+          <div className="startup-row">
+            <span className={`startup-dot ${diskOk ? "is-ready" : "is-missing"}`} />
+            <span className="startup-row-name">{zh ? "硬件" : "Hardware"}</span>
+            <span className="startup-row-size">{hardwareText}</span>
+          </div>
+          <div className="startup-row">
+            <span className={`startup-dot ${missing.length === 0 ? "is-ready" : "is-missing"}`} />
+            <span className="startup-row-name">{zh ? "模型" : "Models"}</span>
+            <span className="startup-row-size">
+              {missing.length === 0
+                ? zh
+                  ? "已就绪"
+                  : "Ready"
+                : zh
+                  ? `${missing.length} 个组件 · ${gb(missingBytes)}`
+                  : `${missing.length} components · ${gb(missingBytes)}`}
+            </span>
+          </div>
         </div>
 
         <div className="startup-list">

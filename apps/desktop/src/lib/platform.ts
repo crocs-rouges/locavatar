@@ -7,6 +7,8 @@ export interface PlatformInfo {
   arch: string;
   gpu_summary: string;
   recommended_backend: string;
+  disk_free_bytes: number;
+  disk_total_bytes: number;
 }
 
 export interface DefaultPaths {
@@ -97,6 +99,8 @@ export async function getPlatformInfo(): Promise<PlatformInfo> {
     arch: "x86_64",
     gpu_summary: "Web Bridge",
     recommended_backend: "Local Server",
+    disk_free_bytes: 0,
+    disk_total_bytes: 0,
   };
 }
 

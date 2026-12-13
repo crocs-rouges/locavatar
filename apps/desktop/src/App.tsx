@@ -71,6 +71,8 @@ export function App() {
     arch: "x86_64",
     gpu_summary: "Detecting...",
     recommended_backend: "Local",
+    disk_free_bytes: 0,
+    disk_total_bytes: 0,
   });
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [online, setOnline] = useState(false);

@@ -64,6 +64,9 @@ pub struct PlatformInfo {
     pub arch: String,
     pub gpu_summary: String,
     pub recommended_backend: String,
+    /// Free / total space on the volume that holds user data.
+    pub disk_free_bytes: u64,
+    pub disk_total_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -297,12 +300,53 @@ fn probe_gpu_summary() -> (String, String) {
 #[tauri::command]
 fn get_platform_info() -> PlatformInfo {
     let (gpu_summary, recommended_backend) = probe_gpu_summary();
+    let (disk_free_bytes, disk_total_bytes) = probe_disk();
     PlatformInfo {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         gpu_summary,
         recommended_backend,
+        disk_free_bytes,
+        disk_total_bytes,
     }
+}
+
+/// Free / total bytes on the volume holding the user data directory.
+fn probe_disk() -> (u64, u64) {
+    #[cfg(target_os = "windows")]
+    {
+        let out = Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "$d=Get-PSDrive C; '{0} {1}' -f $d.Free,$d.Used",
+            ])
+            .output();
+        if let Ok(out) = out {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut parts = text.split_whitespace();
+            if let (Some(free), Some(used)) = (parts.next(), parts.next()) {
+                if let (Ok(free), Ok(used)) = (free.parse::<u64>(), used.parse::<u64>()) {
+                    return (free, free.saturating_add(used));
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(out) = Command::new("df").args(["-k", "/"]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(line) = text.lines().nth(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    let total = cols[1].parse::<u64>().unwrap_or(0) * 1024;
+                    let avail = cols[3].parse::<u64>().unwrap_or(0) * 1024;
+                    return (avail, total);
+                }
+            }
+        }
+    }
+    (0, 0)
 }
 
 /// Runtime-owned data directory (`%APPDATA%\LocAvatar` on Windows).

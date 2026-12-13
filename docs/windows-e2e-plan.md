@@ -123,3 +123,37 @@ dir $env:APPDATA\LocAvatar\models
 - 自检只有模型一项，缺「初始化 / 硬件」两组（C2 未闭合）。
 - 文字回合只有文字回复，没有 TTS 语音。
 - 真实视频引擎仍未在 Windows 上提供（Phase B）。
+
+## 进展（第三轮 · 收尾）
+
+自检补齐为三组，C2 闭合：
+
+```
+初始化   已配置
+硬件     NVIDIA GeForce RTX 4090 · 24 GB · 50.42 GB 可用
+模型     1 个组件 · 41.57 GB
+```
+
+- `PlatformInfo` 增加 `disk_free_bytes` / `disk_total_bytes`（Windows 走 `Get-PSDrive`，
+  Unix 走 `df -k`），启动卡片据此判断磁盘是否够用。
+- 安装版实测同样显示三组，说明资源与命令都随包生效。
+
+### 六个检查点最终状态
+
+| # | 检查点 | 证据 |
+|---|---|---|
+| ① | 应用启动 | 开发版 / 安装版均可启动并进入首启检测 |
+| ② | 启动自检 | 初始化 / 硬件 / 模型 三组（见上图） |
+| ③ | 模型供给 | `cargo test --release models::` 2/2；958.6 MB 缓存落地；mock 开关跳过大文件 |
+| ④ | 后端就绪 | 无引擎 `/status` → `phase=ready`，10 个 MOSS 音色 |
+| ⑤ | 画面 | 画布像素变化 34.74%；文字「你好啊」→「你说的是：你好啊」 |
+| ⑥ | 打包 | NSIS 10.99 MB / MSI 21.02 MiB；装到 `%LOCALAPPDATA%\LocAvatar`，数据在 `%APPDATA%\LocAvatar` |
+
+### 验收命令
+
+```powershell
+cargo test --release models:: -- --nocapture          # ③
+curl http://127.0.0.1:8894/api/avatar-live/status     # ④
+dir $env:LOCALAPPDATA\LocAvatar                       # ⑥
+dir $env:APPDATA\LocAvatar\models                     # ⑥
+```
