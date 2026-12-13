@@ -185,7 +185,7 @@ uint64_t SafetensorsLoader::MappedPages::prefault() const {
 }
 
 Tensor SafetensorsLoader::get_tensor_cuda(const std::string& name) {
-    if (impl_->mapping == MAP_FAILED) return get_tensor(name).to_cuda();
+    if (impl_->mapping == nullptr) return get_tensor(name).to_cuda();
     const auto it = impl_->tensors.find(name);
     if (it == impl_->tensors.end()) throw std::runtime_error("Tensor not found: " + name);
     const auto& info = it->second;

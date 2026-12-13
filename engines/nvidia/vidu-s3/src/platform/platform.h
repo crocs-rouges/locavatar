@@ -23,6 +23,9 @@ std::shared_ptr<const void> map_file(const std::string& path, size_t expected_si
 /// Size of a virtual-memory page (used to align mapped tensor spans).
 size_t page_size();
 
+/// Sets an environment variable for this process (POSIX setenv vs _putenv_s).
+void set_env(const std::string& name, const std::string& value);
+
 /// Runs a child process, resolving `args[0]` through PATH.
 /// `stdin_path` is opened read-only; an empty path means a null device.
 /// `stdout_path` receives stdout (created/truncated); empty leaves it inherited.

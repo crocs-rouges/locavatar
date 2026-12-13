@@ -112,6 +112,10 @@ size_t page_size() {
     return static_cast<size_t>(info.dwPageSize);
 }
 
+void set_env(const std::string& name, const std::string& value) {
+    _putenv_s(name.c_str(), value.c_str());
+}
+
 void run_process(const std::vector<std::string>& args,
                  const std::filesystem::path& stdin_path,
                  const std::filesystem::path& stdout_path) {

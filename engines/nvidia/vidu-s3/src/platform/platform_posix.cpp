@@ -47,6 +47,10 @@ size_t page_size() {
     return value > 0 ? static_cast<size_t>(value) : 0;
 }
 
+void set_env(const std::string& name, const std::string& value) {
+    setenv(name.c_str(), value.c_str(), 1);
+}
+
 void run_process(const std::vector<std::string>& args,
                  const std::filesystem::path& stdin_path,
                  const std::filesystem::path& stdout_path) {

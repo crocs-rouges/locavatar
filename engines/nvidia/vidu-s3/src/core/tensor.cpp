@@ -6,6 +6,7 @@
 #include <cmath>
 #include <limits>
 #include <algorithm>
+#include <string>
 #include <cstring>
 #include <cstddef>
 #include <mutex>

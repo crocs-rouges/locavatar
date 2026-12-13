@@ -4,6 +4,8 @@
 
 #include <array>
 #include <cerrno>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 
 #include <fstream>
@@ -113,10 +115,21 @@ std::vector<uint8_t> resize(const std::string& pixels, int in_w, int in_h, int w
 }
 
 Scratch::Scratch(const std::filesystem::path& parent) {
-    if (!parent.empty()) std::filesystem::create_directories(parent);
-    auto name = (parent / ".vidu-XXXXXX").string();
-    if (!mkdtemp(name.data())) throw std::system_error(errno, std::generic_category(), "Cannot create Vidu work directory");
-    path = std::move(name);
+    std::error_code ec;
+    const auto base = parent.empty() ? std::filesystem::temp_directory_path(ec) : parent;
+    if (ec) throw std::system_error(ec, "Cannot resolve the Vidu temp directory");
+    std::filesystem::create_directories(base, ec);
+    static std::atomic<unsigned> counter{0};
+    for (int attempt = 0; attempt < 128; ++attempt) {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        const auto candidate =
+            base / (".vidu-" + std::to_string(stamp) + "-" + std::to_string(counter.fetch_add(1)));
+        if (std::filesystem::create_directory(candidate, ec) && !ec) {
+            path = candidate;
+            return;
+        }
+    }
+    throw std::runtime_error("Cannot create Vidu work directory");
 }
 
 Scratch::~Scratch() {

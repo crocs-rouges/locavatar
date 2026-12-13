@@ -19,6 +19,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include "platform/platform.h"
 #include "platform/sha256.h"
 #include <thread>
 
@@ -301,7 +302,7 @@ std::vector<Tensor> encode_text(const fs::path& path, const std::vector<Caption>
         std::fill_n(mask.data_ptr<int64_t>() + row * length, token_rows[row].size(), 1);
     }
     auto model = timing.model("text_encoder", "load", [&] {
-        return handle(cache_bf16 ? vidu_t5_open_cached(path.c_str()) : vidu_t5_open(path.c_str()), vidu_t5_close);
+        return handle(cache_bf16 ? vidu_t5_open_cached(path.string().c_str()) : vidu_t5_open(path.string().c_str()), vidu_t5_close);
     });
     return timing.stage("text_conditioning", [&] { return timing.model("text_encoder", "encode", [&] {
         auto input_ids = ids.to(at::kCUDA), input_mask = mask.to(at::kCUDA);
@@ -365,10 +366,10 @@ Tensor speech_input(const Tensor& audio, int tokens) {
 std::pair<Tensor, Tensor> encode_audio(const vidu::AvatarMiniBundle& bundle, const Tensor& audio, Timing& timing,
                                       const Model* resident_dac = nullptr, const Model* resident_speech = nullptr) {
     auto dac = resident_dac ? Model(nullptr, vidu_dac_close) : timing.model("audio_vae", "load", [&] {
-        return handle(vidu_dac_open_with_math(bundle.component("audio_vae").c_str(), 1), vidu_dac_close, true);
+        return handle(vidu_dac_open_with_math(bundle.component("audio_vae").string().c_str(), 1), vidu_dac_close, true);
     });
     auto speech = resident_speech ? Model(nullptr, vidu_wav2vec_close) : timing.model("wav2vec", "load", [&] {
-        return handle(vidu_wav2vec_open(bundle.component("wav2vec").c_str()), vidu_wav2vec_close);
+        return handle(vidu_wav2vec_open(bundle.component("wav2vec").string().c_str()), vidu_wav2vec_close);
     });
     const auto waveform = audio.clamp(-1, 1);
     const auto body = waveform.size(2) / dac_stride;
@@ -413,7 +414,7 @@ Anchors encode_anchors(const Options& args, const vidu::AvatarMiniBundle& bundle
         refs.emplace(path, media::image(path, width, height, tmp, true));
     }
     auto model = timing.model("video_vae", "load_initial_encoder", [&] {
-        return handle(vidu_video_vae_open(bundle.component("video_vae").c_str(), false), vidu_video_vae_close);
+        return handle(vidu_video_vae_open(bundle.component("video_vae").string().c_str(), false), vidu_video_vae_close);
     });
     return timing.stage("encode_pixels", [&] { return timing.model("video_vae", "encode_initial", [&] {
         Anchors result{encode_image(model.get(), low), encode_image(model.get(), high), {}};
@@ -428,7 +429,7 @@ BackboneOutput backbone(const Options& args, const Anchors& anchors, const Tenso
                         const std::vector<Tensor>& captions, const std::vector<Reference>& images, Timing& timing,
                         const Model* resident = nullptr, const std::function<void()>& poll = {}) {
     auto loaded = resident ? Model(nullptr, vidu_backbone_close) : timing.model("backbone", "load", [&] {
-        return handle(vidu_backbone_open_with_attention(args.root.c_str(), args.backbone_math), vidu_backbone_close, true);
+        return handle(vidu_backbone_open_with_attention(args.root.string().c_str(), args.backbone_math), vidu_backbone_close, true);
     });
     const auto& model = resident ? *resident : loaded;
     return timing.stage("backbone", [&] {
@@ -492,10 +493,10 @@ struct Refinement {
 
 Refinement open_refinement(const Options& args, const vidu::AvatarMiniBundle& bundle, Timing& timing) {
     return {
-        timing.model("video_vae", "load", [&] { return handle(vidu_video_vae_open(bundle.component("video_vae").c_str(), false), vidu_video_vae_close); }),
-        timing.model("lightvae", "load", [&] { return handle(vidu_video_vae_open(bundle.component("lightvae").c_str(), true), vidu_video_vae_close); }),
+        timing.model("video_vae", "load", [&] { return handle(vidu_video_vae_open(bundle.component("video_vae").string().c_str(), false), vidu_video_vae_close); }),
+        timing.model("lightvae", "load", [&] { return handle(vidu_video_vae_open(bundle.component("lightvae").string().c_str(), true), vidu_video_vae_close); }),
         timing.model("refiner", "load", [&] {
-            return handle(vidu_refiner_open_with_cache(args.root.c_str(), args.refiner_cache), vidu_refiner_close, true);
+            return handle(vidu_refiner_open_with_cache(args.root.string().c_str(), args.refiner_cache), vidu_refiner_close, true);
         })
     };
 }
@@ -641,8 +642,8 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
                                  const std::vector<Tensor>& captions, const std::vector<Reference>& images,
                                  Timing& timing) {
     // Configure GPU split: GPU 0+1 for Backbone, GPU 2+3 for Refiner + LightVAE/VideoVAE(GPU 2) + NanoVSR(GPU 3)
-    setenv("LOCAVATAR_BACKBONE_DEVICES", "0,1", 1);
-    setenv("LOCAVATAR_REFINER_DEVICES", "2,3", 1);
+    vidu::platform::set_env("LOCAVATAR_BACKBONE_DEVICES", "0,1");
+    vidu::platform::set_env("LOCAVATAR_REFINER_DEVICES", "2,3");
 
     Model backbone_model(nullptr, vidu_backbone_close);
     Model vae_encoder(nullptr, vidu_video_vae_close);
@@ -664,7 +665,7 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
             c10::InferenceMode inf;
             cuda_check(cudaSetDevice(0));
             const auto t0 = Clock::now();
-            backbone_model = handle(vidu_backbone_open_with_attention(args.root.c_str(), args.backbone_math),
+            backbone_model = handle(vidu_backbone_open_with_attention(args.root.string().c_str(), args.backbone_math),
                                     vidu_backbone_close, true);
             cuda_check(cudaSetDevice(0));
             cuda_check(cudaStreamSynchronize(nullptr));
@@ -677,17 +678,17 @@ PipelineResult run_pipeline_4gpu(const Options& args, const vidu::AvatarMiniBund
             cuda_check(cudaSetDevice(2));
             c10::cuda::CUDAGuard g2(2);
             auto t0 = Clock::now();
-            vae_encoder = handle(vidu_video_vae_open(bundle.component("video_vae").c_str(), false), vidu_video_vae_close);
+            vae_encoder = handle(vidu_video_vae_open(bundle.component("video_vae").string().c_str(), false), vidu_video_vae_close);
             cuda_check(cudaStreamSynchronize(nullptr));
             load_vae_s = seconds(t0);
 
             t0 = Clock::now();
-            lightvae_decoder = handle(vidu_video_vae_open(bundle.component("lightvae").c_str(), true), vidu_video_vae_close);
+            lightvae_decoder = handle(vidu_video_vae_open(bundle.component("lightvae").string().c_str(), true), vidu_video_vae_close);
             cuda_check(cudaStreamSynchronize(nullptr));
             load_lvae_s = seconds(t0);
 
             t0 = Clock::now();
-            refiner_model = handle(vidu_refiner_open(args.root.c_str()), vidu_refiner_close, true);
+            refiner_model = handle(vidu_refiner_open(args.root.string().c_str()), vidu_refiner_close, true);
             cuda_check(cudaSetDevice(2));
             cuda_check(cudaStreamSynchronize(nullptr));
             load_ref_s = seconds(t0);
@@ -999,15 +1000,15 @@ int live_worker(Options args) {
     auto text = encode_text(bundle.component("text_encoder"), styles, setup, tmp, args.cache_text_bf16);
     c10::cuda::CUDACachingAllocator::emptyCache();
     auto anchors = encode_anchors(args, bundle, {}, setup, tmp);
-    auto dac = handle(vidu_dac_open_with_math(bundle.component("audio_vae").c_str(), 1), vidu_dac_close, true);
-    auto speech = handle(vidu_wav2vec_open(bundle.component("wav2vec").c_str()), vidu_wav2vec_close);
+    auto dac = handle(vidu_dac_open_with_math(bundle.component("audio_vae").string().c_str(), 1), vidu_dac_close, true);
+    auto speech = handle(vidu_wav2vec_open(bundle.component("wav2vec").string().c_str()), vidu_wav2vec_close);
     int device = 0;
     cuda_check(cudaGetDevice(&device));
     int managed = 0;
     cuda_check(cudaDeviceGetAttribute(&managed, cudaDevAttrConcurrentManagedAccess, device));
     if (!managed) throw std::runtime_error("Live worker needs CUDA concurrent managed memory");
     h3::CudaWeightSet backbone_weights;
-    auto denoiser = handle(vidu_backbone_open_with_attention(args.root.c_str(), args.backbone_math), vidu_backbone_close, true);
+    auto denoiser = handle(vidu_backbone_open_with_attention(args.root.string().c_str(), args.backbone_math), vidu_backbone_close, true);
     backbone_weights.finish_allocation();
     backbone_weights.prefetch(cudaCpuDeviceId);
     h3::CudaWeightSet refiner_weights;
@@ -1150,7 +1151,7 @@ int main(int argc, char** argv) {
         auto args = options(argc, argv);
         if (args.sage_attention >= 0) {
             const std::string val = std::to_string(args.sage_attention);
-            setenv("VIDU_SAGE_ATTN", val.c_str(), 1);
+            vidu::platform::set_env("VIDU_SAGE_ATTN", val);
         } else if (const char* env_sage = std::getenv("VIDU_SAGE_ATTN")) {
             args.sage_attention = std::atoi(env_sage);
         } else {
