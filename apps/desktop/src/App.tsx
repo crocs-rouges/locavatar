@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
 import { SettingsModal } from "./components/SettingsModal";
 import { LogoMark } from "./design/LogoMark";
@@ -13,9 +13,11 @@ import {
   mossListVoices,
   MossVoiceCatalog,
   PlatformInfo,
+  startBackend,
   startDragWindow,
   toggleMaximizeWindow,
 } from "./lib/platform";
+import { StartupGate } from "./views/StartupGate";
 import { LiveWorkspace } from "./views/LiveWorkspace";
 import { LauncherConfig } from "./views/SettingsView";
 
@@ -183,6 +185,25 @@ export function App() {
     return () => window.clearInterval(timer);
   }, [refreshStatus]);
 
+  // The backend lives on localhost and is owned by this app, so start it once
+  // the model root is known instead of making the user click through Settings.
+  const autoStarted = useRef(false);
+  useEffect(() => {
+    if (!isTauriEnv() || autoStarted.current) return;
+    if (!platform || !modelRoot || online) return;
+    autoStarted.current = true;
+    void startBackend({
+      engine_path: launcher.enginePath,
+      model_root: modelRoot,
+      image_path: launcher.imagePath,
+      work_dir: launcher.workDir,
+    })
+      .then((st) => setEndpoint(st.endpoint))
+      .catch(() => {
+        autoStarted.current = false;
+      });
+  }, [online, modelRoot, platform, launcher]);
+
   const voices: VoiceEntry[] = useMemo(() => {
     const localList = mossCatalog?.voices ?? [];
     const serverList = status?.voices ?? [];
@@ -232,6 +253,7 @@ export function App() {
       : status?.phase || (locale === "zh" ? "准备中" : "Busy");
 
   return (
+    <StartupGate locale={locale}>
     <div className="demo-shell">
       {/* Minimal Web-Demo-style Top Bar (doubles as Tauri frameless title bar) */}
       <header
@@ -376,5 +398,6 @@ export function App() {
         />
       )}
     </div>
+    </StartupGate>
   );
 }

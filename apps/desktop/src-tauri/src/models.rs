@@ -275,6 +275,7 @@ where
         }
 
         let mut attempt = 0;
+        let max_attempts = 30;
         loop {
             attempt += 1;
             let have = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
@@ -295,17 +296,33 @@ where
                 .await
                 .map_err(|e| format!("open {}: {e}", part.display()))?;
 
+            let mut stream_error: Option<String> = None;
             let mut stream = resp.bytes_stream();
             let started = std::time::Instant::now();
             let mut last_emit = std::time::Instant::now();
             let mut window_bytes = 0u64;
 
-            while let Some(chunk) = stream.next().await {
+            loop {
                 if cancel.load(Ordering::Relaxed) {
                     out.flush().await.ok();
                     return Err("cancelled".into());
                 }
-                let chunk = chunk.map_err(|e| format!("stream {}: {e}", file.path))?;
+                // A stalled connection looks identical to a slow one from the
+                // socket's point of view, so bound the wait for the next chunk
+                // and resume with a Range request when it trips.
+                let next = tokio::time::timeout(STREAM_IDLE_TIMEOUT, stream.next()).await;
+                let chunk = match next {
+                    Err(_) => {
+                        stream_error = Some(format!("stalled: {}", file.path));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Ok(c))) => c,
+                    Ok(Some(Err(e))) => {
+                        stream_error = Some(format!("stream {}: {e}", file.path));
+                        break;
+                    }
+                };
                 out.write_all(&chunk)
                     .await
                     .map_err(|e| format!("write {}: {e}", part.display()))?;
@@ -313,6 +330,9 @@ where
                 window_bytes += chunk.len() as u64;
                 let elapsed = last_emit.elapsed().as_secs_f64();
                 if elapsed >= 0.25 {
+                    // tokio's File buffers writes; flush so partial progress is
+                    // visible on disk and survives an interrupted run.
+                    out.flush().await.ok();
                     on_progress(Progress {
                         component_id: component_id.clone(),
                         file: file.path.clone(),
@@ -330,6 +350,13 @@ where
             }
             out.flush().await.ok();
             drop(out);
+
+            if let Some(err) = stream_error {
+                if attempt >= max_attempts {
+                    return Err(err);
+                }
+                continue;
+            }
 
             let size = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
             on_progress(Progress {
@@ -350,7 +377,7 @@ where
 
             if size != file.size {
                 let _ = tokio::fs::remove_file(&part).await;
-                if attempt >= 2 {
+                if attempt >= max_attempts {
                     return Err(format!(
                         "{}: expected {} bytes, got {size}",
                         file.path, file.size
@@ -362,7 +389,7 @@ where
             let digest = sha256_file(&part).await?;
             if !digest.eq_ignore_ascii_case(&file.sha256) {
                 let _ = tokio::fs::remove_file(&part).await;
-                if attempt >= 2 {
+                if attempt >= max_attempts {
                     return Err(format!("{}: sha256 mismatch", file.path));
                 }
                 continue;
@@ -394,6 +421,10 @@ where
 /// download / verify / rename path is exercised on every run. Larger files are
 /// treated as cacheable — re-downloading 39 GB on each iteration is pointless.
 pub const SMALL_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Abort a transfer when no chunk arrives for this long; the partial file is
+/// kept and the next attempt resumes with a Range request.
+pub const STREAM_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct DownloadOptions {
@@ -459,6 +490,9 @@ pub fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("LocAvatar/0.1 (+https://github.com/locraftapp/locavatar)")
         .connect_timeout(std::time::Duration::from_secs(20))
+        // The HF CDN stalls on HTTP/2 when tunnelled through some proxies;
+        // HTTP/1.1 has been reliable for range requests and large bodies.
+        .http1_only()
         .build()
         .map_err(|e| e.to_string())
 }
@@ -491,6 +525,42 @@ mod tests {
             }
         }
         assert!(m.total_bytes > 30_000_000_000, "expected ~39.6 GB");
+    }
+
+    /// Provisions the speech stack into the real `%APPDATA%\LocAvatar\models`
+    /// directory so the desktop app can be exercised end-to-end.
+    /// Run explicitly: cargo test --release provision_audio -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn provision_audio_into_appdata() {
+        let m = manifest();
+        let root = std::env::var("LOCAVATAR_MODELS_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| {
+                PathBuf::from(std::env::var("APPDATA").expect("APPDATA"))
+                    .join("LocAvatar")
+                    .join("models")
+            });
+        eprintln!("target = {}", root.display());
+        let client = http_client().expect("client");
+        download(
+            &client,
+            &m,
+            &["audio".to_string(), "docs".to_string()],
+            &root,
+            Arc::new(AtomicBool::new(false)),
+            |p| {
+                if p.phase == "done" {
+                    eprintln!("[done {}/{}] {} ", p.file_index + 1, p.file_total, p.file);
+                }
+            },
+        )
+        .await
+        .expect("provision audio");
+        let report = status(&m, &root);
+        let audio = report.components.iter().find(|c| c.id == "audio").unwrap();
+        assert!(audio.ready, "audio not ready: {audio:?}");
+        eprintln!("audio ready: {} files", audio.files_done);
     }
 
     #[tokio::test]

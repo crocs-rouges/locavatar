@@ -577,6 +577,53 @@ struct WsControlMsg {
     llm: Option<DialogueConfig>,
 }
 
+/// Synthetic RGB frame used when the native video engine is unavailable.
+/// It keeps the transport and the canvas rendering path identical to a real
+/// frame, so the UI can be exercised end-to-end without vidu_generate.
+fn mock_frame(width: u32, height: u32, tick: usize, portrait: Option<&[u8]>) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut rgb = vec![0u8; w * h * 3];
+    let phase = (tick % 240) as f32 / 240.0;
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 3;
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let wave = ((fx * 6.0 + phase * 6.283) .sin() * 0.5 + 0.5)
+                * ((fy * 4.0 - phase * 3.0).sin() * 0.5 + 0.5);
+            rgb[i] = (60.0 + wave * 120.0) as u8;
+            rgb[i + 1] = (70.0 + (1.0 - fy) * 90.0) as u8;
+            rgb[i + 2] = (170.0 + wave * 60.0) as u8;
+        }
+    }
+    if let Some(p) = portrait {
+        // Stamp a centred 1:1 crop of the portrait so the mock is recognisably
+        // LocAvatar rather than an abstract gradient.
+        if let Ok(img) = image::load_from_memory(p) {
+            let thumb = img.resize_exact(
+                (w.min(h) as f32 * 0.6) as u32,
+                (w.min(h) as f32 * 0.6) as u32,
+                image::imageops::FilterType::Triangle,
+            );
+            let (tw, th) = (thumb.width() as usize, thumb.height() as usize);
+            let ox = (w.saturating_sub(tw)) / 2;
+            let oy = (h.saturating_sub(th)) / 2;
+            let rgba = thumb.to_rgba8();
+            for y in 0..th {
+                for x in 0..tw {
+                    let px = rgba.get_pixel(x as u32, y as u32);
+                    let i = ((oy + y) * w + ox + x) * 3;
+                    let a = px[3] as f32 / 255.0;
+                    rgb[i] = (px[0] as f32 * a + rgb[i] as f32 * (1.0 - a)) as u8;
+                    rgb[i + 1] = (px[1] as f32 * a + rgb[i + 1] as f32 * (1.0 - a)) as u8;
+                    rgb[i + 2] = (px[2] as f32 * a + rgb[i + 2] as f32 * (1.0 - a)) as u8;
+                }
+            }
+        }
+    }
+    rgb
+}
+
 async fn handle_native_ws(
     ws: WebSocketUpgrade,
     State(st): State<Arc<NativeEngineState>>,
@@ -616,6 +663,11 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
     let stop_idle = stop_flag.clone();
     let reply_flag = playing_reply.clone();
 
+    let portrait_bytes = {
+        let path = st_idle.portrait_png.read().await.clone();
+        std::fs::read(path).ok()
+    };
+
     let idle_task = tokio::spawn(async move {
         let mut idx = 0usize;
         let mut interval = tokio::time::interval(std::time::Duration::from_micros(1_000_000 / FPS));
@@ -625,6 +677,7 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                 continue;
             }
             let guard = st_idle.idle_loop.read().await;
+            let mut pushed = false;
             if let Some(clip) = guard.as_ref() {
                 if !clip.frames_rgb.is_empty() {
                     let f = idx % clip.frames_rgb.len();
@@ -634,6 +687,21 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                         &clip.frames_rgb[f],
                         &clip.frames_pcm[f],
                     );
+                    if tx_idle.send(Message::Binary(pkt)).await.is_err() {
+                        break;
+                    }
+                    idx += 1;
+                    pushed = true;
+                }
+            }
+            drop(guard);
+            if !pushed {
+                // No engine: synthesise frames so the canvas path still runs.
+                let (mw, mh) = *st_idle.output_dims.read().await;
+                if mw > 0 && mh > 0 {
+                    let rgb = mock_frame(mw, mh, idx, portrait_bytes.as_deref());
+                    let pcm = vec![0u8; 8000];
+                    let pkt = pack_av_frame(mw, mh, &rgb, &pcm);
                     if tx_idle.send(Message::Binary(pkt)).await.is_err() {
                         break;
                     }

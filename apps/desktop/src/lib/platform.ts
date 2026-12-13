@@ -283,3 +283,75 @@ export async function pickFolderDialog(): Promise<string | null> {
   const selected = await open({ directory: true, multiple: false });
   return typeof selected === "string" ? selected : null;
 }
+
+/* ------------------------------------------------------------------ */
+/* Model provisioning                                                  */
+/* ------------------------------------------------------------------ */
+
+export interface ModelComponentStatus {
+  id: string;
+  label: string;
+  required: boolean;
+  size_bytes: number;
+  present_bytes: number;
+  files_done: number;
+  files_total: number;
+  ready: boolean;
+}
+
+export interface ModelStatusReport {
+  root: string;
+  total_bytes: number;
+  present_bytes: number;
+  ready: boolean;
+  components: ModelComponentStatus[];
+}
+
+export interface ModelProgress {
+  component_id: string;
+  file: string;
+  file_index: number;
+  file_total: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  bytes_per_second: number;
+  phase: "download" | "verify" | "done" | "cancelled" | "error";
+  message: string | null;
+}
+
+export async function getModelStatus(): Promise<ModelStatusReport | null> {
+  if (!isTauriEnv()) return null;
+  try {
+    return await tauriInvoke<ModelStatusReport>("models_status");
+  } catch {
+    return null;
+  }
+}
+
+export async function startModelDownload(components: string[]): Promise<void> {
+  if (!isTauriEnv()) return;
+  await tauriInvoke<void>("models_download", { components });
+}
+
+export async function cancelModelDownload(): Promise<void> {
+  if (!isTauriEnv()) return;
+  await tauriInvoke<void>("models_cancel");
+}
+
+export async function onModelProgress(
+  cb: (p: ModelProgress) => void,
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<ModelProgress>("models:progress", (e) => cb(e.payload));
+}
+
+export async function onModelsFinished(
+  cb: (r: { ok: boolean; error: string | null }) => void,
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ ok: boolean; error: string | null }>("models:finished", (e) =>
+    cb(e.payload),
+  );
+}
