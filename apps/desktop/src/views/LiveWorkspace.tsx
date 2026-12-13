@@ -7,6 +7,7 @@ import {
   MicOff,
   Play,
   Plus,
+  Send,
   Square,
   Upload,
   UserRound,
@@ -90,6 +91,8 @@ export function LiveWorkspace({
   const [applyingPortrait, setApplyingPortrait] = useState(false);
 
   const [callState, setCallState] = useState<"idle" | "connecting" | "connected">("idle");
+  const [draft, setDraft] = useState("");
+  const [micAvailable, setMicAvailable] = useState(true);
   const [livePhase, setLivePhase] = useState<string>("idle");
   const [muted, setMuted] = useState(false);
   const [userTranscript, setUserTranscript] = useState("");
@@ -305,7 +308,7 @@ export function LiveWorkspace({
     }
   }
 
-  function startNativeWs(mic: MediaStream): Promise<boolean> {
+  function startNativeWs(mic: MediaStream | null): Promise<boolean> {
     return new Promise((resolve) => {
       const httpUrl = buildApiUrl(endpoint, "/api/avatar-live/native-ws");
       const wsUrl = httpUrl.startsWith("http")
@@ -325,6 +328,7 @@ export function LiveWorkspace({
         audioCtxRef.current = actx;
         nextAudioTimeRef.current = actx.currentTime;
 
+        if (mic) {
         const micSrc = actx.createMediaStreamSource(mic);
         const proc = actx.createScriptProcessor(1024, 1, 1);
         micProcRef.current = proc;
@@ -342,6 +346,7 @@ export function LiveWorkspace({
         };
         micSrc.connect(proc);
         proc.connect(actx.destination);
+        }
 
         const activeLlm = llmModels.find((m) => m.id === selectedLlmId) ?? null;
         ws.send(
@@ -388,14 +393,33 @@ export function LiveWorkspace({
     setErrorMsg(null);
     setCallState("connecting");
 
+    let mic: MediaStream | null = null;
     try {
-      const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mic = await navigator.mediaDevices.getUserMedia({ audio: true });
       micStreamRef.current = mic;
+      setMicAvailable(true);
+    } catch {
+      // No capture device (remote desktop, headless, denied permission):
+      // keep going in typed-only mode instead of blocking the session.
+      setMicAvailable(false);
+      setErrorMsg(null);
+    }
 
+    try {
       const okNative = await startNativeWs(mic);
       if (okNative) {
         setCallState("connected");
         setLivePhase("ready");
+        return;
+      }
+
+      if (!mic) {
+        setErrorMsg(
+          locale === "zh"
+            ? "未检测到麦克风，可用文字输入对话。"
+            : "No microphone found; use the text box to chat.",
+        );
+        setCallState("idle");
         return;
       }
 
@@ -452,6 +476,19 @@ export function LiveWorkspace({
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
       stopCall();
+    }
+  }
+
+  async function sendText() {
+    const text = draft.trim();
+    if (!text || !online) return;
+    if (callState !== "connected") {
+      await startCall();
+    }
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: "text", text }));
+      setDraft("");
     }
   }
 
@@ -535,9 +572,13 @@ export function LiveWorkspace({
 
   const micHint =
     callState !== "connected"
-      ? locale === "zh"
-        ? "尚未连接麦克风"
-        : "Microphone not connected"
+      ? !micAvailable
+        ? locale === "zh"
+          ? "未检测到麦克风，可用文字输入"
+          : "No microphone; type instead"
+        : locale === "zh"
+          ? "尚未连接麦克风"
+          : "Microphone not connected"
       : muted
         ? locale === "zh"
           ? "麦克风已静音"
@@ -782,6 +823,35 @@ export function LiveWorkspace({
                 </label>
               </div>
             )}
+
+            <div className="demo-row" style={{ marginTop: 12 }}>
+              <input
+                className="lc-input"
+                style={{ flex: 1 }}
+                value={draft}
+                placeholder={
+                  locale === "zh" ? "输入文字，回车发送" : "Type a message, press Enter"
+                }
+                disabled={!online || status?.phase !== "ready"}
+                onChange={(e) => setDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    void sendText();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="demo-btn demo-btn-primary"
+                disabled={!online || !draft.trim() || status?.phase !== "ready"}
+                onClick={() => void sendText()}
+                title={locale === "zh" ? "发送文字" : "Send text"}
+              >
+                <Send size={15} />
+                <span>{locale === "zh" ? "发送" : "Send"}</span>
+              </button>
+            </div>
 
             <div className="demo-row" style={{ marginTop: 12 }}>
               {callState === "idle" ? (

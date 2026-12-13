@@ -577,6 +577,8 @@ struct WsControlMsg {
     msg_type: String,
     language: Option<String>,
     llm: Option<DialogueConfig>,
+    /// Payload for `{"type":"text"}` turns.
+    text: Option<String>,
 }
 
 /// Synthetic RGB frame used when the native video engine is unavailable.
@@ -723,6 +725,35 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                         }
                         llm_cfg = ctrl.llm;
                         let _ = out_tx.send(Message::Text(r#"{"type":"ready"}"#.to_string())).await;
+                    } else if ctrl.msg_type == "text" {
+                        // Typed turn: same reply path as speech, but without ASR.
+                        let user_text = ctrl.text.unwrap_or_default().trim().to_string();
+                        if !user_text.is_empty() {
+                            let ev_user =
+                                serde_json::json!({"type": "transcript", "text": user_text});
+                            let _ = out_tx.send(Message::Text(ev_user.to_string())).await;
+                            let reply_text = if let Some(cfg) = llm_cfg.as_ref() {
+                                compose_reply(cfg, &user_text, &language)
+                                    .await
+                                    .unwrap_or_else(|_| {
+                                        if language == "zh" {
+                                            "我没听清，能再说一次吗？".to_string()
+                                        } else {
+                                            "Sorry, could you say that again?".to_string()
+                                        }
+                                    })
+                            } else if language == "zh" {
+                                format!("你说的是：{}", user_text)
+                            } else {
+                                format!("You said: {}", user_text)
+                            };
+                            let ev_reply =
+                                serde_json::json!({"type": "reply_text", "text": reply_text});
+                            let _ = out_tx.send(Message::Text(ev_reply.to_string())).await;
+                            let _ = out_tx
+                                .send(Message::Text(r#"{"type":"idle"}"#.to_string()))
+                                .await;
+                        }
                     } else if ctrl.msg_type == "stop" {
                         break;
                     }
