@@ -174,3 +174,35 @@ ready → endpoint → transcript → reply_text → speaking → rendered → i
   `rendered→idle`），状态芯片不再显示原始事件名。
 - 回车改为 `<form onSubmit>` + `onKeyDown`（带 `isComposing` 保护，避免中文输入法
   回车既上屏又发送）。
+
+## 最终验收（第四轮）
+
+安装版（NSIS 11.02 MB / MSI 21.08 MiB）完整复跑：
+
+| # | 检查点 | 结果 |
+|---|---|---|
+| ① | 启动 | 安装版启动进入首启检测 |
+| ② | 自检 | 初始化 / 硬件（RTX 4090 · 24 GB · 50.15 GB 可用）/ 模型 |
+| ③ | 供给 | 语音栈 958.6 MB 落地；`cargo test --release models::` 2/2（含强制重下与 SHA-256） |
+| ④ | 后端 | 无引擎 `phase=ready`，10 个音色 |
+| ⑤ | 画面 | 头像铺满 + 缓慢亮带；文字回合 `speaking` 阶段推音频与帧 |
+| ⑥ | 打包 | 装到 `%LOCALAPPDATA%\LocAvatar`，数据在 `%APPDATA%\LocAvatar` |
+
+安装版实拍（文字回合，画面铺满）：
+
+```
+你    good morning
+洛洛  你说的是：good morning
+```
+
+### 可复现命令
+
+```powershell
+cargo test --release models:: -- --nocapture        # ③ 下载/校验/续传
+curl http://127.0.0.1:8894/api/avatar-live/status   # ④ phase=ready
+dir $env:LOCALAPPDATA\LocAvatar                     # ⑥ 安装目录
+dir $env:APPDATA\LocAvatar\models                   # ⑥ 数据目录
+```
+
+> 联调期需要 `LOCAVATAR_MOCK_BIG_CACHE=1` 跳过大文件（视频权重 41.57 GB），
+> 真实引擎属 Phase B（nvidia 引擎 Windows 移植）。

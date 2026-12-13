@@ -622,8 +622,8 @@ fn mock_animate(base: &[u8], width: u32, height: u32, tick: usize) -> Vec<u8> {
     let mut y = 0usize;
     while y < h {
         let d = (y as f32 - center).abs();
-        if d < 90.0 {
-            let gain = 1.0 + 0.22 * (1.0 - d / 90.0);
+        if d < 140.0 {
+            let gain = 1.0 + 0.10 * (1.0 - d / 140.0);
             let row = y * width as usize * 3;
             for px in 0..width as usize {
                 let i = row + px * 3;
