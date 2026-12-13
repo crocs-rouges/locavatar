@@ -274,6 +274,21 @@ where
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         let part = partial_path(&dst);
+
+        // Announce the file before the first byte arrives: a stalled connection
+        // would otherwise leave the UI without any progress at all.
+        on_progress(Progress {
+            component_id: component_id.clone(),
+            file: file.path.clone(),
+            file_index: index,
+            file_total,
+            downloaded_bytes: downloaded_total,
+            total_bytes,
+            bytes_per_second: 0.0,
+            phase: "download".into(),
+            message: Some("connecting".into()),
+        });
+
         if options.should_refetch(file) {
             let _ = tokio::fs::remove_file(&dst).await;
             let _ = tokio::fs::remove_file(&part).await;
@@ -300,6 +315,17 @@ where
                     if attempt >= max_attempts {
                         return Err(format!("GET {}: {e}", file.path));
                     }
+                    on_progress(Progress {
+                        component_id: component_id.clone(),
+                        file: file.path.clone(),
+                        file_index: index,
+                        file_total,
+                        downloaded_bytes: downloaded_total + have,
+                        total_bytes,
+                        bytes_per_second: 0.0,
+                        phase: "download".into(),
+                        message: Some(format!("retry {attempt}")),
+                    });
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
                     continue;
                 }

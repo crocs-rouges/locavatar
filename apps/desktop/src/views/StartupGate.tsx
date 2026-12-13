@@ -200,11 +200,9 @@ export function StartupGate({
               <span>{progress ? speed(progress.bytes_per_second) : ""}</span>
             </div>
             <div className="startup-file">
-              {progress?.phase === "verify"
-                ? zh
-                  ? `校验 ${progress.file}`
-                  : `Verifying ${progress.file}`
-                : progress?.file ?? ""}
+              {progress
+                ? `${progress.message ? progress.message + " · " : ""}${progress.file}`
+                : ""}
             </div>
           </div>
         ) : null}
@@ -218,6 +216,27 @@ export function StartupGate({
             onClick={() => setSkipped(true)}
           >
             {zh ? "稍后" : "Later"}
+          </button>
+          <button
+            type="button"
+            className="lc-btn-secondary"
+            disabled={busy}
+            title={
+              zh
+                ? "只安装语音合成 / 识别 / 检测，约 1 GB"
+                : "Install only the speech components (~1 GB)"
+            }
+            onClick={() => {
+              if (!status) return;
+              setError(null);
+              setBusy(true);
+              void startModelDownload(["audio", "docs"]).catch((e) => {
+                setBusy(false);
+                setError(String(e));
+              });
+            }}
+          >
+            {zh ? "仅语音组件" : "Speech only"}
           </button>
           <button
             type="button"
