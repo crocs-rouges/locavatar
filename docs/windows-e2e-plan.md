@@ -93,3 +93,33 @@ dir $env:APPDATA\LocAvatar\models
    导致后端去找不存在的 TTS 目录。启动前需要校验或清空。
 4. **RDP 会话没有麦克风**：前端 `getUserMedia` 失败（`Requested device not found`），
    不会建立会话，所以画布停在 poster。要在无麦克风环境演示画面，需要一条「仅预览」通路。
+
+## 进展（第二轮）
+
+| 检查点 | 状态 | 证据 |
+|---|---|---|
+| C1 启动 | ✅ | 开发版与安装版都能起来 |
+| C2 自检 | ⚠️ | 目前只有"模型"一项；初始化/硬件尚未在应用内呈现 |
+| C3 模型供给 | ✅ | 大文件 curl 预置 + mock 开关；小文件走 app 下载器（SHA-256、续传、拒单重试） |
+| C4 后端就绪 | ✅ | 安装版 `/status` → `phase=ready`，10 个音色 |
+| C5 画面 | ✅ | 画布变化 34.74%；文字对话「你好啊」→「你说的是：你好啊」 |
+| C6 打包 | ✅ | NSIS 10.99 MB / MSI 21.02 MB，装到 `%LOCALAPPDATA%\LocAvatar`，数据在 `%APPDATA%\LocAvatar` |
+
+### 本轮修复
+
+1. **安装包缺默认头像** → `assets/demo/avatar_example_image.png` 未随包分发，
+   安装态报 `Read default portrait failed`。现作为 `resources/portrait.png`
+   打包，`get_default_paths` 在源码路径不存在时回退到资源目录。
+2. **安装位置被旧注册表劫持** → `HKCU\Software\locraft\LocAvatar` 默认值仍指向
+   `E:\__test\LocAvatar`，新装也会落到旧路径。清掉该键后正常落到
+   `%LOCALAPPDATA%\LocAvatar`。
+3. **无麦克风无法开会话** → `getUserMedia` 失败不再阻断；WS 会话照常建立，
+   画布由后端 mock 帧驱动。
+4. **新增文字通道** → `{"type":"text"}` 复用回复链路（跳过 ASR），
+   界面加输入框 + 发送按钮（回车也可）。
+
+### 已知缺口
+
+- 自检只有模型一项，缺「初始化 / 硬件」两组（C2 未闭合）。
+- 文字回合只有文字回复，没有 TTS 语音。
+- 真实视频引擎仍未在 Windows 上提供（Phase B）。

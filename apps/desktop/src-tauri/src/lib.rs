@@ -400,10 +400,23 @@ fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
     };
     let image_path = {
         let p1 = root.join("assets").join("demo").join("avatar_example_image.png");
+        let p2 = root.join("assets").join("portrait.png");
+        // Installed builds ship the default portrait as a bundle resource; the
+        // repo-relative paths above only resolve in a source checkout.
+        let bundled = app
+            .path()
+            .resource_dir()
+            .ok()
+            .map(|d| d.join("resources").join("portrait.png"))
+            .filter(|p| p.is_file());
         if p1.is_file() {
             p1
+        } else if p2.is_file() {
+            p2
+        } else if let Some(p) = bundled {
+            p
         } else {
-            root.join("assets").join("portrait.png")
+            p2
         }
     };
     DefaultPaths {
