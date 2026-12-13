@@ -215,7 +215,15 @@ export function LiveWorkspace({
     try {
       const ev = JSON.parse(raw) as Record<string, unknown>;
       const type = String(ev.type || ev.event || ev.stage || "");
-      if (type) setLivePhase(type);
+      // Server events are finer-grained than the UI phases; fold them so the
+      // stage chip never shows a raw protocol name.
+      const phaseAlias: Record<string, string> = {
+        partial: "listening",
+        transcript: "endpoint",
+        reply_text: "reacting",
+        rendered: "idle",
+      };
+      if (type) setLivePhase(phaseAlias[type] ?? type);
 
       if (type === "partial" || type === "transcript") {
         setUserTranscript(String(ev.text || ev.transcript || ""));
@@ -824,7 +832,14 @@ export function LiveWorkspace({
               </div>
             )}
 
-            <div className="demo-row" style={{ marginTop: 12 }}>
+            <form
+              className="demo-row"
+              style={{ marginTop: 12 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                void sendText();
+              }}
+            >
               <input
                 className="lc-input"
                 style={{ flex: 1 }}
@@ -835,23 +850,24 @@ export function LiveWorkspace({
                 disabled={!online || status?.phase !== "ready"}
                 onChange={(e) => setDraft(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter") {
+                  // Skip while an IME is composing, otherwise Enter would both
+                  // commit the composition and send the message.
+                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                     e.preventDefault();
                     void sendText();
                   }
                 }}
               />
               <button
-                type="button"
+                type="submit"
                 className="demo-btn demo-btn-primary"
                 disabled={!online || !draft.trim() || status?.phase !== "ready"}
-                onClick={() => void sendText()}
                 title={locale === "zh" ? "发送文字" : "Send text"}
               >
                 <Send size={15} />
                 <span>{locale === "zh" ? "发送" : "Send"}</span>
               </button>
-            </div>
+            </form>
 
             <div className="demo-row" style={{ marginTop: 12 }}>
               {callState === "idle" ? (

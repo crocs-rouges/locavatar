@@ -584,48 +584,57 @@ struct WsControlMsg {
 /// Synthetic RGB frame used when the native video engine is unavailable.
 /// It keeps the transport and the canvas rendering path identical to a real
 /// frame, so the UI can be exercised end-to-end without vidu_generate.
-fn mock_frame(width: u32, height: u32, tick: usize, portrait: Option<&[u8]>) -> Vec<u8> {
+/// Full-bleed base image for the synthetic stream: the portrait is scaled to
+/// cover the output resolution so the mock looks like a real shot rather than a
+/// small stamp. Falls back to a gradient when no portrait is available.
+fn mock_base(width: u32, height: u32, portrait: Option<&[u8]>) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
+    if let Some(bytes) = portrait {
+        if let Ok(img) = image::load_from_memory(bytes) {
+            let fitted = img.resize_to_fill(width, height, image::imageops::FilterType::Triangle);
+            let rgb = fitted.to_rgb8();
+            if rgb.len() == w * h * 3 {
+                return rgb.into_raw();
+            }
+        }
+    }
     let mut rgb = vec![0u8; w * h * 3];
-    let phase = (tick % 240) as f32 / 240.0;
     for y in 0..h {
         for x in 0..w {
             let i = (y * w + x) * 3;
             let fx = x as f32 / w as f32;
             let fy = y as f32 / h as f32;
-            let wave = ((fx * 6.0 + phase * 6.283) .sin() * 0.5 + 0.5)
-                * ((fy * 4.0 - phase * 3.0).sin() * 0.5 + 0.5);
-            rgb[i] = (60.0 + wave * 120.0) as u8;
+            rgb[i] = (60.0 + fx * 120.0) as u8;
             rgb[i + 1] = (70.0 + (1.0 - fy) * 90.0) as u8;
-            rgb[i + 2] = (170.0 + wave * 60.0) as u8;
-        }
-    }
-    if let Some(p) = portrait {
-        // Stamp a centred 1:1 crop of the portrait so the mock is recognisably
-        // LocAvatar rather than an abstract gradient.
-        if let Ok(img) = image::load_from_memory(p) {
-            let thumb = img.resize_exact(
-                (w.min(h) as f32 * 0.6) as u32,
-                (w.min(h) as f32 * 0.6) as u32,
-                image::imageops::FilterType::Triangle,
-            );
-            let (tw, th) = (thumb.width() as usize, thumb.height() as usize);
-            let ox = (w.saturating_sub(tw)) / 2;
-            let oy = (h.saturating_sub(th)) / 2;
-            let rgba = thumb.to_rgba8();
-            for y in 0..th {
-                for x in 0..tw {
-                    let px = rgba.get_pixel(x as u32, y as u32);
-                    let i = ((oy + y) * w + ox + x) * 3;
-                    let a = px[3] as f32 / 255.0;
-                    rgb[i] = (px[0] as f32 * a + rgb[i] as f32 * (1.0 - a)) as u8;
-                    rgb[i + 1] = (px[1] as f32 * a + rgb[i + 1] as f32 * (1.0 - a)) as u8;
-                    rgb[i + 2] = (px[2] as f32 * a + rgb[i + 2] as f32 * (1.0 - a)) as u8;
-                }
-            }
+            rgb[i + 2] = (170.0 + fx * 60.0) as u8;
         }
     }
     rgb
+}
+
+/// Cheap per-frame animation on top of the base: a soft horizontal band that
+/// travels down the image, so motion is visible without re-encoding video.
+fn mock_animate(base: &[u8], width: u32, height: u32, tick: usize) -> Vec<u8> {
+    let h = height as usize;
+    let band = (tick % 240) as f32 / 240.0;
+    let center = band * h as f32;
+    let mut out = base.to_vec();
+    let mut y = 0usize;
+    while y < h {
+        let d = (y as f32 - center).abs();
+        if d < 90.0 {
+            let gain = 1.0 + 0.22 * (1.0 - d / 90.0);
+            let row = y * width as usize * 3;
+            for px in 0..width as usize {
+                let i = row + px * 3;
+                for c in 0..3 {
+                    out[i + c] = ((out[i + c] as f32) * gain).min(255.0) as u8;
+                }
+            }
+        }
+        y += 2;
+    }
+    out
 }
 
 async fn handle_native_ws(
@@ -674,6 +683,7 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
 
     let idle_task = tokio::spawn(async move {
         let mut idx = 0usize;
+        let mut cached: Option<(u32, u32, Vec<u8>)> = None;
         let mut interval = tokio::time::interval(std::time::Duration::from_micros(1_000_000 / FPS));
         while !stop_idle.load(Ordering::Relaxed) {
             interval.tick().await;
@@ -703,7 +713,15 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                 // No engine: synthesise frames so the canvas path still runs.
                 let (mw, mh) = *st_idle.output_dims.read().await;
                 if mw > 0 && mh > 0 {
-                    let rgb = mock_frame(mw, mh, idx, portrait_bytes.as_deref());
+                    let needs_build = cached
+                        .as_ref()
+                        .map(|(w, h, _)| *w != mw || *h != mh)
+                        .unwrap_or(true);
+                    if needs_build {
+                        cached = Some((mw, mh, mock_base(mw, mh, portrait_bytes.as_deref())));
+                    }
+                    let base = &cached.as_ref().expect("mock base").2;
+                    let rgb = mock_animate(base, mw, mh, idx);
                     let pcm = vec![0u8; 8000];
                     let pkt = pack_av_frame(mw, mh, &rgb, &pcm);
                     if tx_idle.send(Message::Binary(pkt)).await.is_err() {
@@ -729,6 +747,9 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                         // Typed turn: same reply path as speech, but without ASR.
                         let user_text = ctrl.text.unwrap_or_default().trim().to_string();
                         if !user_text.is_empty() {
+                            let _ = out_tx
+                                .send(Message::Text(r#"{"type":"endpoint"}"#.to_string()))
+                                .await;
                             let ev_user =
                                 serde_json::json!({"type": "transcript", "text": user_text});
                             let _ = out_tx.send(Message::Text(ev_user.to_string())).await;
@@ -750,6 +771,118 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                             let ev_reply =
                                 serde_json::json!({"type": "reply_text", "text": reply_text});
                             let _ = out_tx.send(Message::Text(ev_reply.to_string())).await;
+
+                            // Speak the reply: TTS audio plus video frames, so a typed
+                            // turn behaves like a spoken one. Without an engine the
+                            // frames come from the same synthetic source as idle.
+                            let voice_id = st.current_voice.read().await.clone();
+                            let tts_pcm = {
+                                let mut guard = st.tts.lock().await;
+                                match guard.as_mut() {
+                                    Some(tts) => tts.synthesize(&reply_text, &voice_id).unwrap_or_default(),
+                                    None => Vec::new(),
+                                }
+                            };
+
+                            if !tts_pcm.is_empty() {
+                                let pcm_bytes: Vec<u8> = tts_pcm
+                                    .iter()
+                                    .flat_map(|s| s.to_le_bytes())
+                                    .collect();
+                                let dur = ((pcm_bytes.len() / 2) as f64
+                                    / (TTS_SAMPLE_RATE as f64))
+                                    .clamp(0.6, 12.0);
+                                playing_reply.store(true, Ordering::Relaxed);
+                                let _ = out_tx
+                                    .send(Message::Text(
+                                        serde_json::json!({"type":"speaking"}).to_string(),
+                                    ))
+                                    .await;
+
+                                let mut used_worker = false;
+                                if let Some(worker) = st.worker.lock().await.as_mut() {
+                                    let wav_path = st.paths.work_dir.join("turn_audio.wav");
+                                    if let Ok(bytes) = encode_wav_stereo_48k(&tts_pcm) {
+                                        let _ = std::fs::write(&wav_path, bytes);
+                                        let req_id =
+                                            st.next_req_id.fetch_add(1, Ordering::Relaxed);
+                                        let ww = worker.width;
+                                        let wh = worker.height;
+                                        let frame_rgb = (ww * wh * 3) as usize;
+                                        let frame_pcm = 8000usize;
+                                        let wav_str = wav_path.to_string_lossy().to_string();
+                                        let tx_w = out_tx.clone();
+                                        let _ = worker.render_stream(
+                                            req_id,
+                                            dur,
+                                            false,
+                                            42,
+                                            Some(&wav_str),
+                                            |chunk| {
+                                                for f in 0..chunk.count {
+                                                    let r0 = f * frame_rgb;
+                                                    let r1 = r0 + frame_rgb;
+                                                    let p0 = f * frame_pcm;
+                                                    let p1 = p0 + frame_pcm;
+                                                    if r1 <= chunk.rgb.len() {
+                                                        let pcm_slice = if p1 <= chunk.pcm.len() {
+                                                            &chunk.pcm[p0..p1]
+                                                        } else {
+                                                            &[]
+                                                        };
+                                                        let pkt = pack_av_frame(
+                                                            ww,
+                                                            wh,
+                                                            &chunk.rgb[r0..r1],
+                                                            pcm_slice,
+                                                        );
+                                                        let _ = tx_w.try_send(Message::Binary(pkt));
+                                                    }
+                                                }
+                                                Ok(())
+                                            },
+                                        );
+                                        used_worker = true;
+                                    }
+                                }
+
+                                if !used_worker {
+                                    let (mw, mh) = *st.output_dims.read().await;
+                                    if mw > 0 && mh > 0 {
+                                        let portrait =
+                                            std::fs::read(st.portrait_png.read().await.clone()).ok();
+                                        let base = mock_base(mw, mh, portrait.as_deref());
+                                        let frames =
+                                            ((dur * FPS as f64) as usize).max(1);
+                                        let per = (pcm_bytes.len() / frames).max(2);
+                                        for i in 0..frames {
+                                            let rgb = mock_animate(&base, mw, mh, i);
+                                            let p0 = i * per;
+                                            let p1 = ((i + 1) * per).min(pcm_bytes.len());
+                                            let pkt = pack_av_frame(mw, mh, &rgb, &pcm_bytes[p0..p1]);
+                                            if out_tx
+                                                .send(Message::Binary(pkt))
+                                                .await
+                                                .is_err()
+                                            {
+                                                break;
+                                            }
+                                            tokio::time::sleep(std::time::Duration::from_micros(
+                                                1_000_000 / FPS,
+                                            ))
+                                            .await;
+                                        }
+                                    }
+                                }
+
+                                playing_reply.store(false, Ordering::Relaxed);
+                                let _ = out_tx
+                                    .send(Message::Text(
+                                        serde_json::json!({"type":"rendered"}).to_string(),
+                                    ))
+                                    .await;
+                            }
+
                             let _ = out_tx
                                 .send(Message::Text(r#"{"type":"idle"}"#.to_string()))
                                 .await;

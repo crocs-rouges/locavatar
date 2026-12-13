@@ -157,3 +157,20 @@ curl http://127.0.0.1:8894/api/avatar-live/status     # ④
 dir $env:LOCALAPPDATA\LocAvatar                       # ⑥
 dir $env:APPDATA\LocAvatar\models                     # ⑥
 ```
+
+## 进展（第四轮 · 文字对话的真实反馈）
+
+打字回合原来只回文字，界面停在"等你开口"，看起来像没反应。现在：
+
+```
+ready → endpoint → transcript → reply_text → speaking → rendered → idle
+```
+
+- `speaking` 阶段合成 TTS 并推音频 + 视频帧；无引擎时帧来自合成源，
+  有引擎时走 `render_stream`，前端渲染路径完全一致。
+- mock 画面改成**铺满**：头像按输出分辨率 `resize_to_fill`，再叠加一条缓慢
+  下移的亮带作为动作，不再是小贴图浮在渐变上。
+- 客户端把协议事件折叠成 UI 阶段（`transcript→endpoint`、`reply_text→reacting`、
+  `rendered→idle`），状态芯片不再显示原始事件名。
+- 回车改为 `<form onSubmit>` + `onKeyDown`（带 `isComposing` 保护，避免中文输入法
+  回车既上屏又发送）。
