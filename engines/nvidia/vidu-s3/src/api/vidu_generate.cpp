@@ -19,7 +19,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
-#include <openssl/sha.h>
+#include "platform/sha256.h"
 #include <thread>
 
 namespace {
@@ -256,12 +256,7 @@ size_t active_caption(const std::vector<Caption>& sequence, double timestamp) {
 }
 
 std::string digest(const std::string& text) {
-    std::array<unsigned char, SHA256_DIGEST_LENGTH> value{};
-    SHA256(reinterpret_cast<const unsigned char*>(text.data()), text.size(), value.data());
-    constexpr char hex[] = "0123456789abcdef";
-    std::string result;
-    for (const auto byte : value) { result += hex[byte >> 4]; result += hex[byte & 15]; }
-    return result;
+    return vidu::sha256_hex(vidu::sha256(text));
 }
 
 std::pair<int, int> scaled_size(const fs::path& path, int preset, const media::Scratch& tmp) {

@@ -1,6 +1,5 @@
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
-find_package(OpenSSL REQUIRED COMPONENTS Crypto)
 
 set(LOCAVATAR_LIBTORCH_ROOT "" CACHE PATH "CUDA-enabled Linux LibTorch root or torch package directory")
 set(LOCAVATAR_CUDNN_ROOT "" CACHE PATH "cuDNN installation root")
@@ -83,6 +82,7 @@ if(NOT vidu_sm75_only)
         third_party/flash-attn/flash_fwd_hdim128_bf16_sm80.cu)
 endif()
 
+list(APPEND vidu_cuda_sources src/platform/sha256.cpp)
 if(WIN32)
     list(APPEND vidu_cuda_sources src/platform/platform_win32.cpp)
 else()
@@ -110,7 +110,7 @@ add_library(vidu_avatar STATIC
     src/models/vidu_dac.cpp src/cuda/vidu_dac.cu src/models/vidu_backbone_aten.cpp)
 target_compile_definitions(vidu_avatar PRIVATE LOCRAFT_VIDU_USE_ATEN)
 target_include_directories(vidu_avatar SYSTEM PUBLIC third_party/nlohmann/include)
-target_link_libraries(vidu_avatar PUBLIC vidu_cuda PRIVATE vidu_torch OpenSSL::Crypto)
+target_link_libraries(vidu_avatar PUBLIC vidu_cuda PRIVATE vidu_torch)
 
 add_library(vidu_refiner SHARED src/api/vidu_refiner_api.cpp)
 target_link_libraries(vidu_refiner PRIVATE vidu_avatar)
@@ -172,7 +172,7 @@ add_custom_target(vidu_tokenizer_cli DEPENDS "${tokenizer_output}")
 
 add_executable(vidu_generate src/api/vidu_generate.cpp src/api/vidu_native_media.cpp src/models/nanovsr.cpp)
 add_dependencies(vidu_generate vidu_tokenizer_cli)
-target_link_libraries(vidu_generate PRIVATE vidu_avatar vidu_refiner vidu_conditioning vidu_torch OpenSSL::Crypto)
+target_link_libraries(vidu_generate PRIVATE vidu_avatar vidu_refiner vidu_conditioning vidu_torch)
 add_executable(vidu_validate src/api/vidu_validate.cpp)
 target_link_libraries(vidu_validate PRIVATE vidu_avatar)
 
