@@ -1,5 +1,6 @@
 mod asr;
 mod llm;
+mod models;
 mod portrait;
 mod sentencepiece;
 mod server;
@@ -12,9 +13,10 @@ use server::{start_http_server, EnginePaths, NativeEngineState};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::async_runtime::JoinHandle;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tts::{
     decode_audio_to_stereo_48k, delete_custom_voice_file, encode_wav_stereo_48k, MossTts,
     VoiceInfo, TTS_SAMPLE_RATE,
@@ -303,11 +305,94 @@ fn get_platform_info() -> PlatformInfo {
     }
 }
 
+/// Runtime-owned data directory (`%APPDATA%\LocAvatar` on Windows).
+fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    app.path()
+        .data_dir()
+        .map(|d| d.join("LocAvatar"))
+        .map_err(|e| e.to_string())
+}
+
+fn models_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("models"))
+}
+
+fn manifest_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Ok(dir) = app.path().resource_dir() {
+        for candidate in [
+            dir.join("resources").join(models::MANIFEST_FILE),
+            dir.join(models::MANIFEST_FILE),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join(models::MANIFEST_FILE);
+    if dev.is_file() {
+        return Ok(dev);
+    }
+    Err("model manifest not found".to_string())
+}
+
+fn load_manifest(app: &tauri::AppHandle) -> Result<models::Manifest, String> {
+    models::Manifest::load(&manifest_path(app)?)
+}
+
+struct ModelsState {
+    cancel: Arc<AtomicBool>,
+}
+
 #[tauri::command]
-fn get_default_paths() -> DefaultPaths {
+fn models_manifest(app: tauri::AppHandle) -> Result<models::Manifest, String> {
+    load_manifest(&app)
+}
+
+#[tauri::command]
+fn models_status(app: tauri::AppHandle) -> Result<models::StatusReport, String> {
+    let manifest = load_manifest(&app)?;
+    Ok(models::status(&manifest, &models_root(&app)?))
+}
+
+#[tauri::command]
+async fn models_download(
+    app: tauri::AppHandle,
+    state: State<'_, ModelsState>,
+    components: Vec<String>,
+) -> Result<(), String> {
+    let manifest = load_manifest(&app)?;
+    let root = models_root(&app)?;
+    let client = models::http_client()?;
+    state.cancel.store(false, Ordering::Relaxed);
+    let cancel = state.cancel.clone();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let result = models::download(&client, &manifest, &components, &root, cancel, |p| {
+            let _ = handle.emit("models:progress", &p);
+        })
+        .await;
+        let _ = handle.emit(
+            "models:finished",
+            serde_json::json!({ "ok": result.is_ok(), "error": result.err() }),
+        );
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
+    state.cancel.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
     let root = find_project_root();
-    let model_root = root.join("models").join("avatar-mini-int4");
-    let work_dir = root.join(".locavatar-work");
+    let data_dir = app_data_dir(&app).unwrap_or_else(|_| root.join(".locavatar"));
+    let model_root = data_dir.join("models");
+    let work_dir = data_dir.join("work");
     let engine_path = if cfg!(target_os = "windows") {
         root.join("build").join("vidu_generate.exe")
     } else {
@@ -921,12 +1006,19 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(host)
         .manage(moss)
+        .manage(ModelsState {
+            cancel: Arc::new(AtomicBool::new(false)),
+        })
         .invoke_handler(tauri::generate_handler![
             get_platform_info,
             get_default_paths,
             get_default_poster,
             inspect_models,
             inspect_models_grouped,
+            models_manifest,
+            models_status,
+            models_download,
+            models_cancel,
             moss_list_voices,
             moss_clone_draft,
             moss_preview_clone,

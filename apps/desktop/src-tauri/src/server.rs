@@ -136,27 +136,33 @@ impl NativeEngineState {
         *self.portrait_png.write().await = out_png.clone();
 
         let (_, scale) = parse_size_preset(&size)?;
-        self.log(format!("Spawning native vidu_generate worker ({}x{}, scale={})", aw, ah, scale)).await;
+        // The native video engine is optional: without it the app still runs,
+        // with TTS/ASR available and video generation disabled.
+        if self.paths.engine_path.is_file() {
+            self.log(format!("Spawning native vidu_generate worker ({}x{}, scale={})", aw, ah, scale)).await;
 
-        let worker = NativeWorker::spawn(
-            &self.paths.engine_path,
-            &self.paths.model_root,
-            &out_png,
-            &self.paths.work_dir,
-            aw,
-            ah,
-            scale,
-            &[],
-        )?;
-        let w_w = worker.width;
-        let w_h = worker.height;
-        *self.output_dims.write().await = (w_w, w_h);
-        *self.worker.lock().await = Some(worker);
+            let worker = NativeWorker::spawn(
+                &self.paths.engine_path,
+                &self.paths.model_root,
+                &out_png,
+                &self.paths.work_dir,
+                aw,
+                ah,
+                scale,
+                &[],
+            )?;
+            let w_w = worker.width;
+            let w_h = worker.height;
+            *self.output_dims.write().await = (w_w, w_h);
+            *self.worker.lock().await = Some(worker);
 
-        *self.phase.write().await = "generating_idle".to_string();
-        self.log("Rendering 3 idle loop clips...").await;
-        let idle = self.generate_idle_loop(w_w, w_h).await?;
-        *self.idle_loop.write().await = Some(idle);
+            *self.phase.write().await = "generating_idle".to_string();
+            self.log("Rendering 3 idle loop clips...").await;
+            let idle = self.generate_idle_loop(w_w, w_h).await?;
+            *self.idle_loop.write().await = Some(idle);
+        } else {
+            self.log("vidu_generate not found: video disabled, audio-only mode.").await;
+        }
 
         let moss_dir = self.paths.model_root.join("tts").join("moss-tts-nano-onnx");
         let voices_dir = self.paths.work_dir.join("voices");
