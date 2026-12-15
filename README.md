@@ -8,6 +8,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
+[![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
 [![License](https://img.shields.io/badge/License-Vidu%20S3%20%26%20MiniMax%20H3-green.svg)](THIRD_PARTY_NOTICES.md)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -37,6 +38,7 @@
 - **Above Real-Time Generation**: Up to **40.66 fps** (`384×2 → 768×1280`) and **29.7 fps** (`480×2 → 960×1280` streaming) with Vidu S3, and **29.0 fps** (`480×640` 1×) / **27.6 fps** (`384` Sol-24L VAE) with SenseNova-Realita H3 on a single RTX 5090; **24.57–26.68 fps** (`288×2` / `288` Vidu S3) and **21.5 fps** (`288` Sol-24L Realita H3) on a single RTX 4090.
 - **Dual-Engine Flexibility**: Switch live between **Vidu S3** (ultra-sharp 2-stage Backbone+Refiner) and **SenseNova-Realita H3** (17-frame causal KV-cache streaming, RefA2V & RefA2VA, FAST8 / 24L Sol-H3 / Full 36L Video VAEs).
 - **Custom Portraits & OpenAI-Compatible LLMs**: Upload any portrait ratio (`288×2` up to `768`), chat out of the box or connect any local/cloud OpenAI-compatible LLM.
+- **Real-Time Virtual Try-On (`WearAct-480p`)**: Pure C++20/CUDA 12.8 native engine (zero Python, zero LibTorch) running **35.4–36.5 fps** steady (`33.76 fps` e2e) at `480×832` in **10.69 GiB VRAM** on a single RTX 5090 — built directly into the LocAvatar Web Demo (`Live Try-On · WearAct`).
 
 ---
 
@@ -69,6 +71,40 @@ Same 3-engine comparison measured on a single **RTX 4090 (`sm_89`, 22.5 GiB)** a
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_en_288x2_4090.mp4"><strong>▶ Watch RTX 4090 Real-Time 288×2 Comparison (576×768)</strong></a>
 </p>
+
+---
+
+## Real-Time Virtual Try-On (`WearAct-480p`)
+
+LocAvatar now includes a **pure C++20/CUDA 12.8 native streaming virtual try-on engine (`wearact_native`)** powered by our pre-quantized FP8 E4M3 DiT + cuDNN 9 + 64-channel LightVAE pack ([`locraftapp/wearact-480p-fp8`](https://huggingface.co/locraftapp/wearact-480p-fp8)), integrated directly into the Web Demo (`Live Try-On · WearAct` mode).
+
+<!-- GITHUB_INLINE_VIDEO: Drag wearact_demo_showcase_en.mp4 into GitHub editor and paste the user-attachments URL here for native inline playback -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_en.mp4">
+    <img src="docs/images/wearact-demo-en.jpg" alt="Play the LocAvatar WearAct-480p Real-Time Virtual Try-On Demo Showcase (EN, 6 Official Cases)" width="900" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_en.mp4"><strong>▶ Watch Full LocAvatar Real-Time Try-On UI Showcase — EN (6 Official Cases, 1600×960)</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_zh.mp4"><strong>▶ Watch ZH UI Showcase</strong></a>
+</p>
+
+### WearAct-480p Single-GPU RTX 5090 Performance (`480×832`, 6 Official Cases)
+
+All 6 official WearAct cases (bundled `dance_01`/`dance_02` + `WearAct-Bench` diversity, bottoms, garment interaction, and full outfit) reproduced with identical inputs, prompts, and seed — **outperforming the upstream 5-GPU `35.2 fps` cluster setup on a single RTX 5090** with zero artifact frames (`584/584` frames verified):
+
+| Official Case | Category | Frames | Official PyTorch BF16 (Steady / E2E) | Pure C++/CUDA Native (Steady / E2E) | Speedup | Peak VRAM (Official → Native) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `dance_01` (Pink Tweed Jacket) | Official Bundled · Top | 125 | 8.39 / 7.50 fps (`16.68 s`) | **35.51 / 33.76 fps** (`3.70 s`) | **4.23×** | `28.4 GiB` → **`10.69 GiB`** |
+| `dance_02` (Navy Ruffled Cardigan) | Official Bundled · Top | 125 | 8.38 / 7.78 fps (`16.06 s`) | **35.50 / 33.74 fps** (`3.71 s`) | **4.24×** | `28.4 GiB` → **`10.69 GiB`** |
+| `short_diversity_000002` (Puffer Vest) | WearAct-Bench · Diversity | 71 | 7.84 / 7.21 fps (`9.84 s`) | **36.03 / 30.40 fps** (`2.34 s`) | **4.60×** | `28.4 GiB` → **`10.69 GiB`** |
+| `short_diversity_000003` (Cargo Skirt) | WearAct-Bench · Bottoms | 81 | 8.27 / 7.63 fps (`10.61 s`) | **35.63 / 31.50 fps** (`2.57 s`) | **4.31×** | `28.4 GiB` → **`10.69 GiB`** |
+| `interaction_expected_000001` (Striped Tee) | WearAct-Bench · Interaction | 57 | 7.87 / 7.11 fps (`8.02 s`) | **36.50 / 30.42 fps** (`1.87 s`) | **4.64×** | `28.4 GiB` → **`10.69 GiB`** |
+| `long_video_000015` (Sequin Mini Dress) | WearAct-Bench · Full Outfit | 125 | 8.59 / 7.96 fps (`15.70 s`) | **35.41 / 33.66 fps** (`3.71 s`) | **4.12×** | `28.4 GiB` → **`10.69 GiB`** |
+
+- **Engine Stack**: Fused QKV FP8 E4M3 cuBLASLt GEMM + FlashAttention-2 (`hdim=128`) + cuDNN 9 64-ch LightVAE (`31.6 ms / 8f`, **15.3×** faster decode) + 2-Stream Async Overlap (`2.16 s` warmup, `0` Python / LibTorch runtime overhead).
 
 ---
 
@@ -162,6 +198,7 @@ Detailed installation, build, CLI flags, multi-GPU, and RTX 4090 sync guides liv
 
 - **Vidu S3 Complete Guide**: [docs/VIDU_S3.md](docs/VIDU_S3.md) · [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md)
 - **SenseNova-Realita (H3) Complete Guide**: [docs/H3_REALITA.md](docs/H3_REALITA.md) · [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md)
+- **WearAct-480p Real-Time Virtual Try-On Guide**: [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) · [HF `locraftapp/wearact-480p-fp8`](https://huggingface.co/locraftapp/wearact-480p-fp8)
 
 <details>
 <summary><strong>Quick Start — Vidu S3 (Download, Build &amp; Run)</strong></summary>
@@ -241,13 +278,52 @@ MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
 
 </details>
 
+<details>
+<summary><strong>Quick Start — WearAct-480p Real-Time Virtual Try-On (Build, CLI &amp; Web Demo)</strong></summary>
+
+```bash
+# 1. Download pre-quantized FP8 + LightVAE pack (5.8 GiB total)
+huggingface-cli download locraftapp/wearact-480p-fp8 --local-dir models/wearact-480p-fp8
+
+# 2. Build standalone pure C++20/CUDA 12.8 engine (zero Python, zero LibTorch; arch=89 for 4090, 120 for 5090)
+cudnn_root=$(.venv/bin/python -c 'import nvidia.cudnn, pathlib; print(pathlib.Path(nvidia.cudnn.__file__).parent)')
+cmake -S engines/nvidia/wearact/native -B build-wearact-sm120 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DLOCAVATAR_CUDNN_ROOT="$cudnn_root"
+cmake --build build-wearact-sm120 --target wearact_native -j "$(nproc)"
+
+# 3. Encode a try-on prompt once (requires Wan2.2-TI2V-5B UMT5-XXL tokenizer & weights)
+.venv/bin/python engines/nvidia/wearact/encode_prompt.py \
+  --base-dir models/Wan2.2-TI2V-5B \
+  --prompt "Replace the person's top with the jacket in [image1], preserving face, pose, and background." \
+  --out runs/wearact_cond.safetensors
+
+# 4. Run 35.5 FPS streaming try-on CLI (480x832, 10.69 GiB VRAM on RTX 5090)
+LD_LIBRARY_PATH="$cudnn_root/lib:$LD_LIBRARY_PATH" \
+./build-wearact-sm120/bin/wearact_native \
+  --dit models/wearact-480p-fp8/wearact-480p-fp8-e4m3.safetensors \
+  --vae-enc models/wearact-480p-fp8/wan22_vae_encoder_bf16.safetensors \
+  --vae-dec models/wearact-480p-fp8/lightvae_wan22_64ch_decoder.safetensors \
+  --cond runs/wearact_cond.safetensors \
+  --input-video input.mp4 --ref-image garment.png --out-mp4 output.mp4
+
+# 5. Launch the interactive Live Try-On Web Demo (open http://127.0.0.1:8894/?mode=tryon)
+(cd apps/web && npm ci && npm run build)
+WEARACT_FP8_DIR="$PWD/models/wearact-480p-fp8" \
+WEARACT_BASE_DIR="$PWD/models/Wan2.2-TI2V-5B" \
+PORT=8894 apps/web/run-wearact-demo.sh
+```
+
+See [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) for FP8 re-quantization (`export_fp8.py`) and PyTorch/Triton parity tools.
+
+</details>
+
 ---
 
 ## Platform Support
 
 | Platform | Backend | Status |
 | --- | --- | --- |
-| **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3, CLI, Web Demo & Multi-GPU) |
+| **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3 + WearAct-480p, CLI, Web Demo & Multi-GPU) |
 | **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
@@ -271,6 +347,7 @@ LocAvatar builds on and draws inspiration from the following open-source models,
 | **Video Avatar Models** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3) ([HF](https://huggingface.co/GensPI/Vidu-S3)) | 2-stage Avatar Mini backbone + Refiner + LightVAE (`locraftapp/vidu-s3-avatar-mini-int4`) |
 | | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita) ([HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)) | 4-step causal streaming H3 avatar DiT (`locraftapp/h3-realtime`) |
 | | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) & [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | Base H3 architecture, 36L Video/Audio VAEs, and 2-step DWD adapter |
+| **Virtual Try-On** | [WearAct-480p](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct) ([HF](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p)) | 5B causal TokenCat streaming video try-on DiT (`locraftapp/wearact-480p-fp8`, pure C++/CUDA FP8 + 64-ch LightVAE) |
 | **Fast Video VAEs** | [Sol-H3-VAE (24L)](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 24-layer non-causal shifted-window H3 video decoder (`--vae sol24`) |
 | | [FastH3 (8L)](https://huggingface.co/locraftapp/h3-realtime) & [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) | 8-layer streaming H3 decoder (`--vae fast8`) and Vidu S3 image encoder |
 | **Text & Speech Stack** | [Qwen3-VL-32B](https://huggingface.co/Qwen) & [T5Gemma-9B](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it) | Multimodal & text condition encoders (4-bit NVFP4 / INT4) |
@@ -286,6 +363,7 @@ LocAvatar builds on and draws inspiration from the following open-source models,
 
 - **Vidu S3**: Governed by the [Vidu S3 Community Model License Agreement](LICENSE) (*"This product is based on Vidu S3"*).
 - **SenseNova-Realita V1.0, MiniMax-H3, Pi-H3, Sol-H3-VAE & FastH3**: Upstream inference code for SenseNova-Realita and Sol-H3-VAE is Apache-2.0; model weights are governed by the [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE).
+- **WearAct-480p, Wan2.2-TI2V-5B & LightVAE (64-ch)**: Apache-2.0 (see [engines/nvidia/wearact/THIRD_PARTY_NOTICES.md](engines/nvidia/wearact/THIRD_PARTY_NOTICES.md)).
 - **Other Components**: Qwen3-VL-32B (Apache-2.0), NanoVSR (MIT), Silero VAD (MIT), CUTLASS (BSD-3-Clause), FlashAttention (BSD-3-Clause), SageAttention (Apache-2.0).
 
 See [NOTICE](NOTICE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete legal notices and per-component license terms.

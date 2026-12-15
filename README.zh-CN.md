@@ -8,6 +8,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
+[![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
 [![License](https://img.shields.io/badge/License-Vidu%20S3%20%26%20MiniMax%20H3-green.svg)](THIRD_PARTY_NOTICES.md)
 
 [English](README.md) | **简体中文**
@@ -37,6 +38,7 @@
 - **超越实时的生成吞吐**：单卡 RTX 5090 上 Vidu S3 可达 **40.66 fps**（`384×2 → 768×1280`）与 **29.7 fps**（`480×2 → 960×1280` 实时流式）；SenseNova-Realita H3 可达 **29.0 fps**（`480×640` 原生）与 **27.6 fps**（`384` Sol-24L VAE）；单卡 RTX 4090 上 Vidu S3 `288×2` 实测 **24.57 fps**（`288` 批测均值 **26.68 fps**）、Realita H3 `Sol-24L` 可达 **21.5 fps**。
 - **双引擎与多档 VAE 自由切换**：支持 **Vidu S3**（两阶段高锐度 Backbone+Refiner）与 **SenseNova-Realita H3**（17 帧因果 KV-Cache 流式推理、RefA2V / RefA2VA、FAST8 / Sol-24L / Full 36L 三档 Video VAE）。
 - **任意人像 & 自由对接 LLM**：支持上传任意比例人像（`288×2` 至 `768`），开箱即用并可随时接入本地/云端 OpenAI 兼容大模型。
+- **实时视频换衣（`WearAct-480p`）**：全新纯 C++20/CUDA 12.8 原生引擎（零 Python、零 LibTorch），单卡 RTX 5090 `480×832` 稳态达 **35.4–36.5 fps**（端到端 `33.76 fps`）、显存仅 **10.69 GiB**，并已无缝集成至 Web Demo（`实时换衣 · WearAct` 模式）。
 
 ---
 
@@ -69,6 +71,40 @@
   &nbsp;·&nbsp;
   <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_compare_3in1_zh_288x2_4090.mp4"><strong>▶ 播放 RTX 4090 实时 288×2 对比（576×768）</strong></a>
 </p>
+
+---
+
+## 实时视频换衣（`WearAct-480p`）
+
+LocAvatar 现已新增**纯 C++20/CUDA 12.8 原生流式视频换衣引擎（`wearact_native`）**，配套预量化 FP8 E4M3 DiT + cuDNN 9 + 64 通道 LightVAE 权重包（[`locraftapp/wearact-480p-fp8`](https://huggingface.co/locraftapp/wearact-480p-fp8)），并直接集成到 Web Demo 顶栏的 **`实时换衣 · WearAct`** 模式中。
+
+<!-- GITHUB_INLINE_VIDEO: 将 wearact_demo_showcase_zh.mp4 拖入 GitHub 网页编辑框并替换下方链接即可直接内嵌播放 -->
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_zh.mp4">
+    <img src="docs/images/wearact-demo-zh.jpg" alt="播放 LocAvatar WearAct-480p 实时视频换衣界面合集演示（中文，6 组官方示例）" width="900" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_zh.mp4"><strong>▶ 播放 LocAvatar 实时换衣完整界面合集演示 — 中文（6 组官方案例，1600×960）</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://huggingface.co/locraftapp/wearact-480p-fp8/resolve/main/demos/wearact_demo_showcase_en.mp4"><strong>▶ 观看英文界面演示</strong></a>
+</p>
+
+### WearAct-480p 单卡 RTX 5090 实测性能（`480×832`，6 组官方案例全复现）
+
+在统一输入视频、目标服装、提示词与随机种子下完整复现 6 组官方案例（官方仓库自带 `dance_01`/`dance_02` + `WearAct-Bench` 上装/下装/服装交互/全身换装），**单卡即超越官方 5 卡集群的 `35.2 fps`**，全部 `584/584` 帧零噪点、零跳帧：
+
+| 官方案例 | 类型 | 帧数 | 官方 PyTorch BF16（稳态 / E2E） | 纯 C++/CUDA 原生引擎（稳态 / E2E） | 提速倍率 | 峰值显存（官方 → 原生） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `dance_01`（粉白粗花呢外套） | Official Bundled · 上装 | 125 | 8.39 / 7.50 fps（`16.68 s`） | **35.51 / 33.76 fps**（`3.70 s`） | **4.23×** | `28.4 GiB` → **`10.69 GiB`** |
+| `dance_02`（藏青荷叶边开衫） | Official Bundled · 上装 | 125 | 8.38 / 7.78 fps（`16.06 s`） | **35.50 / 33.74 fps**（`3.71 s`） | **4.24×** | `28.4 GiB` → **`10.69 GiB`** |
+| `short_diversity_000002`（黑色羽绒马甲） | WearAct-Bench · 多样性 | 71 | 7.84 / 7.21 fps（`9.84 s`） | **36.03 / 30.40 fps**（`2.34 s`） | **4.60×** | `28.4 GiB` → **`10.69 GiB`** |
+| `short_diversity_000003`（深绿工装荷叶裙） | WearAct-Bench · 下装 | 81 | 8.27 / 7.63 fps（`10.61 s`） | **35.63 / 31.50 fps**（`2.57 s`） | **4.31×** | `28.4 GiB` → **`10.69 GiB`** |
+| `interaction_expected_000001`（蓝橙条纹 T 恤） | WearAct-Bench · 服装交互 | 57 | 7.87 / 7.11 fps（`8.02 s`） | **36.50 / 30.42 fps**（`1.87 s`） | **4.64×** | `28.4 GiB` → **`10.69 GiB`** |
+| `long_video_000015`（橙红亮片连衣裙） | WearAct-Bench · 全身换装 | 125 | 8.59 / 7.96 fps（`15.70 s`） | **35.41 / 33.66 fps**（`3.71 s`） | **4.12×** | `28.4 GiB` → **`10.69 GiB`** |
+
+- **核心技术栈**：融合 QKV 的 FP8 E4M3 cuBLASLt GEMM + FlashAttention-2（`hdim=128`）+ cuDNN 9 64 通道 LightVAE（`31.6 ms / 8f`，解码提速 **15.3×**）+ 双流异步流水线（预热仅 `2.16 s`，运行期零 Python / LibTorch 依赖）。
 
 ---
 
@@ -162,6 +198,7 @@ flowchart LR
 
 - **Vidu S3 完整使用指南**：[docs/VIDU_S3.md](docs/VIDU_S3.md) · [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md)
 - **SenseNova-Realita（H3）完整使用指南**：[docs/H3_REALITA.md](docs/H3_REALITA.md) · [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md)
+- **WearAct-480p 实时视频换衣指南**：[engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) · [HF `locraftapp/wearact-480p-fp8`](https://huggingface.co/locraftapp/wearact-480p-fp8)
 
 <details>
 <summary><strong>快速上手 — Vidu S3（模型下载、编译与 CLI）</strong></summary>
@@ -241,13 +278,52 @@ MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
 
 </details>
 
+<details>
+<summary><strong>快速上手 — WearAct-480p 实时视频换衣（编译、CLI 与 Web Demo）</strong></summary>
+
+```bash
+# 1. 下载预量化 FP8 + LightVAE 权重包（总计 5.8 GiB）
+huggingface-cli download locraftapp/wearact-480p-fp8 --local-dir models/wearact-480p-fp8
+
+# 2. 独立编译纯 C++20/CUDA 12.8 原生引擎（零 Python / 零 LibTorch；RTX 4090 将 arch 改为 89）
+cudnn_root=$(.venv/bin/python -c 'import nvidia.cudnn, pathlib; print(pathlib.Path(nvidia.cudnn.__file__).parent)')
+cmake -S engines/nvidia/wearact/native -B build-wearact-sm120 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 -DLOCAVATAR_CUDNN_ROOT="$cudnn_root"
+cmake --build build-wearact-sm120 --target wearact_native -j "$(nproc)"
+
+# 3. 预编码换衣提示词（每个新提示词仅需运行一次，需 Wan2.2-TI2V-5B 的 UMT5-XXL 权重）
+.venv/bin/python engines/nvidia/wearact/encode_prompt.py \
+  --base-dir models/Wan2.2-TI2V-5B \
+  --prompt "Replace the person's top with the jacket in [image1], preserving face, pose, and background." \
+  --out runs/wearact_cond.safetensors
+
+# 4. 运行 35.5 FPS 流式换衣 CLI（RTX 5090 480x832，显存 10.69 GiB）
+LD_LIBRARY_PATH="$cudnn_root/lib:$LD_LIBRARY_PATH" \
+./build-wearact-sm120/bin/wearact_native \
+  --dit models/wearact-480p-fp8/wearact-480p-fp8-e4m3.safetensors \
+  --vae-enc models/wearact-480p-fp8/wan22_vae_encoder_bf16.safetensors \
+  --vae-dec models/wearact-480p-fp8/lightvae_wan22_64ch_decoder.safetensors \
+  --cond runs/wearact_cond.safetensors \
+  --input-video input.mp4 --ref-image garment.png --out-mp4 output.mp4
+
+# 5. 启动实时换衣交互 Web Demo（打开 http://127.0.0.1:8894/?mode=tryon）
+(cd apps/web && npm ci && npm run build)
+WEARACT_FP8_DIR="$PWD/models/wearact-480p-fp8" \
+WEARACT_BASE_DIR="$PWD/models/Wan2.2-TI2V-5B" \
+PORT=8894 apps/web/run-wearact-demo.sh
+```
+
+更多 FP8 导出脚本（`export_fp8.py`）与 PyTorch/Triton 对照验证说明见 [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md)。
+
+</details>
+
 ---
 
 ## 平台支持
 
 | 平台 | 推理后端 | 当前状态 |
 | --- | --- | --- |
-| **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3，CLI、Web Demo 与多卡） |
+| **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3 + WearAct-480p，CLI、Web Demo 与多卡） |
 | **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
@@ -271,6 +347,7 @@ LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化�
 | **视频数字人底模** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3)（[HF](https://huggingface.co/GensPI/Vidu-S3)） | 两阶段 Avatar Mini Backbone + Refiner + LightVAE（`locraftapp/vidu-s3-avatar-mini-int4`） |
 | | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita)（[HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)） | 4 步因果流式 H3 实时数字人 DiT（`locraftapp/h3-realtime`） |
 | | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 与 [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | H3 基础架构、36L 视频/音频 VAE 及 2 步 DWD 加速适配器 |
+| **实时视频换衣** | [WearAct-480p](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct)（[HF](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p)） | 5B 因果 TokenCat 流式视频换衣 DiT（`locraftapp/wearact-480p-fp8`，纯 C++/CUDA FP8 + 64 通道 LightVAE） |
 | **高速视频 VAE** | [Sol-H3-VAE（24L）](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 24 层非因果移位窗口 H3 视频解码器（`--vae sol24`） |
 | | [FastH3（8L）](https://huggingface.co/locraftapp/h3-realtime) 与 [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) | 8 层流式 H3 解码器（`--vae fast8`）与 Vidu S3 图像编码器 |
 | **多模态与语音链路** | [Qwen3-VL-32B](https://huggingface.co/Qwen) 与 [T5Gemma-9B](https://huggingface.co/google/t5gemma-9b-9b-prefixlm-it) | 多模态与文本条件编码器（4-bit NVFP4 / INT4） |
@@ -286,6 +363,7 @@ LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化�
 
 - **Vidu S3**：遵循 [Vidu S3 Community Model License Agreement](LICENSE)（*“This product is based on Vidu S3.”*）。
 - **SenseNova-Realita V1.0、MiniMax-H3、Pi-H3、Sol-H3-VAE 与 FastH3**：SenseNova-Realita 与 Sol-H3-VAE 上游代码遵循 Apache-2.0，相关模型权重均遵循 [MiniMax H3 Community License Agreement](licenses/MINIMAX-H3-LICENSE)。
+- **WearAct-480p、Wan2.2-TI2V-5B 与 LightVAE（64 通道）**：均遵循 Apache-2.0（详见 [engines/nvidia/wearact/THIRD_PARTY_NOTICES.md](engines/nvidia/wearact/THIRD_PARTY_NOTICES.md)）。
 - **其余组件**：Qwen3-VL-32B（Apache-2.0）、NanoVSR（MIT）、Silero VAD（MIT）、CUTLASS（BSD-3-Clause）、FlashAttention（BSD-3-Clause）、SageAttention（Apache-2.0）。
 
 完整声明与逐组件条款请参阅 [NOTICE](NOTICE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
