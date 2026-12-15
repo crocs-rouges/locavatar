@@ -4,6 +4,7 @@ import { ChevronRight, Gauge, Mic, MicOff, MessageSquare, Plus, Square, Trash2, 
 import { LogoMark } from './design/LogoMark';
 import { openProxyStream, type DialogueConfig } from './avatar-live-proxy';
 import { TryOnPanel } from './tryon-panel';
+import { SwapPanel } from './swap-panel';
 import './styles/avatar-live.css';
 
 const endpoint = '/api/avatar-live';
@@ -328,9 +329,10 @@ function AvatarLive() {
   const adopted = useRef(false);
 
   const [uiLang, setUiLang] = useState<Language>(loadUiLang);
-  const [appMode, setAppMode] = useState<'avatar' | 'tryon'>(() => {
+  const [appMode, setAppMode] = useState<'avatar' | 'tryon' | 'swap'>(() => {
     try {
-      return new URLSearchParams(window.location.search).get('mode') === 'tryon' ? 'tryon' : 'avatar';
+      const m = new URLSearchParams(window.location.search).get('mode');
+      return m === 'tryon' ? 'tryon' : m === 'swap' ? 'swap' : 'avatar';
     } catch { return 'avatar'; }
   });
   const t = copy[uiLang];
@@ -944,6 +946,9 @@ function AvatarLive() {
         <button type="button" aria-pressed={appMode === 'tryon'} onClick={() => setAppMode('tryon')}>
           {uiLang === 'zh' ? '实时换衣 · WearAct' : 'Live Try-On · WearAct'}
         </button>
+        <button type="button" aria-pressed={appMode === 'swap'} onClick={() => setAppMode('swap')}>
+          {uiLang === 'zh' ? '实时换人 · Loxi-Edit' : 'Live Swap · Loxi-Edit'}
+        </button>
       </div>
       <span className="spacer" />
       <a className="repo-pill" href="https://github.com/locraftapp/locavatar" target="_blank" rel="noreferrer">
@@ -955,12 +960,14 @@ function AvatarLive() {
       </div>
       {appMode === 'avatar' ? (
         <span className="chip" data-state={chipState}>{label}</span>
+      ) : appMode === 'tryon' ? (
+        <span className="chip" data-state="live">WearAct C++/CUDA</span>
       ) : (
-        <span className="chip" data-state="live">{uiLang === 'zh' ? 'WearAct C++/CUDA' : 'WearAct C++/CUDA'}</span>
+        <span className="chip" data-state="live">Loxi-Edit C++/CUDA</span>
       )}
     </header>
 
-    {appMode === 'tryon' ? <TryOnPanel uiLang={uiLang} /> : <div className="live-layout">
+    {appMode === 'tryon' ? <TryOnPanel uiLang={uiLang} /> : appMode === 'swap' ? <SwapPanel uiLang={uiLang} /> : <div className="live-layout">
       <div className="live-column">
         <section className="card">
           <h2><UserRound size={15} />{t.portraitTitle}<span className="hint">{status?.avatar_width ? `${status.avatar_width} × ${status.avatar_height}` : ''}</span></h2>
