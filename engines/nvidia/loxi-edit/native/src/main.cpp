@@ -191,10 +191,12 @@ int run_parity_mode(const std::string& high_path, const std::string& low_path,
 
 int main(int argc, char** argv) {
     std::string high_ckpt, low_ckpt, vae_enc_ckpt, vae_dec_ckpt, input_video, ref_image, out_mp4, parity_path;
-    int width = 480, height = 832, max_frames = 125, seed = 43, warmup_runs = 1;
+    int width = 480, height = 832, out_width = 0, out_height = 0, max_frames = 125, seed = 43, warmup_runs = 1;
+    float cas_strength = -1.0f;
     double fps = 24.0;
     bool async_overlap = true;
     bool use_sage = true;
+    bool use_cuda_graph = true;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -213,16 +215,26 @@ int main(int argc, char** argv) {
         else if (a == "--verify-parity") parity_path = need("--verify-parity");
         else if (a == "--width") width = std::stoi(need("--width"));
         else if (a == "--height") height = std::stoi(need("--height"));
+        else if (a == "--out-width") out_width = std::stoi(need("--out-width"));
+        else if (a == "--out-height") out_height = std::stoi(need("--out-height"));
+        else if (a == "--cas") cas_strength = std::stof(need("--cas"));
         else if (a == "--max-frames") max_frames = std::stoi(need("--max-frames"));
         else if (a == "--fps") fps = std::stod(need("--fps"));
         else if (a == "--seed") seed = std::stoi(need("--seed"));
         else if (a == "--warmup") warmup_runs = std::stoi(need("--warmup"));
         else if (a == "--no-overlap") async_overlap = false;
         else if (a == "--no-sage") use_sage = false;
+        else if (a == "--no-graph") use_cuda_graph = false;
         else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
             return 2;
         }
+    }
+    if (out_width <= 0) out_width = width;
+    if (out_height <= 0) out_height = height;
+    const bool need_post = (out_width != width || out_height != height || cas_strength > 1e-4f);
+    if (cas_strength < 0.0f) {
+        cas_strength = (out_width != width || out_height != height) ? 0.38f : 0.0f;
     }
 
     if (!parity_path.empty()) {
@@ -247,6 +259,7 @@ int main(int argc, char** argv) {
     cudaStreamCreateWithFlags(&vae_stream, cudaStreamNonBlocking);
 
     LoxiDiT dit;
+    dit.set_use_cuda_graph(use_cuda_graph);
     dit.load(high_ckpt, low_ckpt, dit_stream);
     dit.prepare(lat_h, lat_w, dit_stream);
 
@@ -259,6 +272,7 @@ int main(int argc, char** argv) {
 
     // Total latent frames = 1 + (T - 1) / 4; chunks = total_lat - 1 (chunk 0 emits 2 lat = 5 pix, rest emit 1 lat = 4 pix)
     const size_t frame_bytes = static_cast<size_t>(width) * height * 3;
+    const size_t out_frame_bytes = static_cast<size_t>(out_width) * out_height * 3;
     const int total_lat = 1 + (orig_count - 1) / 4;
     const int total_chunks = std::max(1, total_lat - 1);
     const int out_pix_total = 5 + (total_chunks - 1) * 4;
@@ -267,13 +281,15 @@ int main(int argc, char** argv) {
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
     const double load_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_load0).count();
-    std::printf("[LOAD] %.2fs | vram_used=%.2f GiB | video=%dx%d (%d frames -> %d chunks) | vae_dim=(%d,%d) | sage=%d\n",
+    std::printf("[LOAD] %.2fs | vram_used=%.2f GiB | video=%dx%d->%dx%d (cas=%.2f) (%d frames -> %d chunks) | vae_dim=(%d,%d) | sage=%d | graph=%d\n",
                 load_s, (total_b - free_b) / (1024.0 * 1024.0 * 1024.0),
-                width, height, orig_count, total_chunks, vae.enc_base_dim(), vae.dec_base_dim(), use_sage ? 1 : 0);
+                width, height, out_width, out_height, cas_strength,
+                orig_count, total_chunks, vae.enc_base_dim(), vae.dec_base_dim(), use_sage ? 1 : 0, use_cuda_graph ? 1 : 0);
 
     // Pre-allocate reusable device buffers
     const size_t one_lat_elems = static_cast<size_t>(16) * lat_h * lat_w;
     uint8_t *d_ref_pix = nullptr, *d_enc_pix = nullptr, *d_dec_pix = nullptr;
+    uint8_t *d_post_tmp = nullptr, *d_post_out = nullptr;
     __nv_bfloat16 *d_ref_lat = nullptr;
     __nv_bfloat16 *d_cond_lat[2] = {nullptr, nullptr};
     __nv_bfloat16 *d_clean_lat[2] = {nullptr, nullptr};
@@ -284,6 +300,10 @@ int main(int argc, char** argv) {
     cudaMalloc(&d_ref_pix, frame_bytes);
     cudaMalloc(&d_enc_pix, 4 * frame_bytes);
     cudaMalloc(&d_dec_pix, 5 * frame_bytes);
+    if (need_post) {
+        cudaMalloc(&d_post_tmp, 5 * out_frame_bytes);
+        cudaMalloc(&d_post_out, 5 * out_frame_bytes);
+    }
     cudaMalloc(&d_ref_lat, one_lat_elems * sizeof(__nv_bfloat16));
     cudaMalloc(&d_cond_tmp0, one_lat_elems * sizeof(__nv_bfloat16));
     cudaMalloc(&d_cond_tmp1, one_lat_elems * sizeof(__nv_bfloat16));
@@ -315,8 +335,8 @@ int main(int argc, char** argv) {
     const bool vid_registered = (cudaHostRegister(vid_rgb.data(), vid_rgb.size(), cudaHostRegisterReadOnly) == cudaSuccess);
 
     uint8_t* h_pinned_out = nullptr;
-    cudaMallocHost(&h_pinned_out, 5 * frame_bytes);
-    std::vector<uint8_t> out_rgb(static_cast<size_t>(out_pix_total) * frame_bytes);
+    cudaMallocHost(&h_pinned_out, 5 * out_frame_bytes);
+    std::vector<uint8_t> out_rgb(static_cast<size_t>(out_pix_total) * out_frame_bytes);
 
     auto encode_chunk_cond = [&](int cid, __nv_bfloat16* dst_cond_cfhw, cudaStream_t st) {
         const size_t hw = static_cast<size_t>(lat_h) * lat_w;
@@ -375,9 +395,14 @@ int main(int argc, char** argv) {
                 auto t2 = std::chrono::steady_clock::now();
 
                 int got_f = vae.decode_latent_to_u8(d_clean_lat[0], f, lat_h, lat_w, d_dec_pix, vae_stream);
-                cudaMemcpyAsync(h_pinned_out, d_dec_pix, static_cast<size_t>(got_f) * frame_bytes, cudaMemcpyDeviceToHost, vae_stream);
+                const uint8_t* d_final_pix = d_dec_pix;
+                if (need_post) {
+                    vae21_bicubic_cas_u8(d_dec_pix, d_post_tmp, d_post_out, got_f, height, width, out_height, out_width, cas_strength, vae_stream);
+                    d_final_pix = d_post_out;
+                }
+                cudaMemcpyAsync(h_pinned_out, d_final_pix, static_cast<size_t>(got_f) * out_frame_bytes, cudaMemcpyDeviceToHost, vae_stream);
                 cudaStreamSynchronize(vae_stream);
-                std::memcpy(out_rgb.data() + static_cast<size_t>(cursor) * frame_bytes, h_pinned_out, static_cast<size_t>(got_f) * frame_bytes);
+                std::memcpy(out_rgb.data() + static_cast<size_t>(cursor) * out_frame_bytes, h_pinned_out, static_cast<size_t>(got_f) * out_frame_bytes);
                 auto t3 = std::chrono::steady_clock::now();
 
                 stats.push_back({cid, got_f,
@@ -420,18 +445,23 @@ int main(int argc, char** argv) {
                 // 3. Drain previous chunk's decoded frames
                 if (prev_cid >= 0) {
                     cudaEventSynchronize(ev_dec[prev_cid & 1]);
-                    std::memcpy(out_rgb.data() + static_cast<size_t>(prev_cursor) * frame_bytes,
-                                h_pinned_out, static_cast<size_t>(prev_got) * frame_bytes);
+                    std::memcpy(out_rgb.data() + static_cast<size_t>(prev_cursor) * out_frame_bytes,
+                                h_pinned_out, static_cast<size_t>(prev_got) * out_frame_bytes);
                     auto now = std::chrono::steady_clock::now();
                     double dt = std::chrono::duration<double, std::milli>(now - t_prev).count();
                     t_prev = now;
                     stats.push_back({prev_cid, prev_got, 0, 0, 0, dt});
                 }
 
-                // 4. Queue current chunk's VAE decode on vae_stream
+                // 4. Queue current chunk's VAE decode (+ optional GPU Bicubic+CAS upscale) on vae_stream
                 cudaStreamWaitEvent(vae_stream, ev_dit[cur], 0);
                 int got_f = vae.decode_latent_to_u8(d_clean_lat[cur], f, lat_h, lat_w, d_dec_pix, vae_stream);
-                cudaMemcpyAsync(h_pinned_out, d_dec_pix, static_cast<size_t>(got_f) * frame_bytes, cudaMemcpyDeviceToHost, vae_stream);
+                const uint8_t* d_final_pix = d_dec_pix;
+                if (need_post) {
+                    vae21_bicubic_cas_u8(d_dec_pix, d_post_tmp, d_post_out, got_f, height, width, out_height, out_width, cas_strength, vae_stream);
+                    d_final_pix = d_post_out;
+                }
+                cudaMemcpyAsync(h_pinned_out, d_final_pix, static_cast<size_t>(got_f) * out_frame_bytes, cudaMemcpyDeviceToHost, vae_stream);
                 cudaEventRecord(ev_dec[cur], vae_stream);
 
                 prev_cid = cid;
@@ -441,8 +471,8 @@ int main(int argc, char** argv) {
             }
             if (prev_cid >= 0) {
                 cudaEventSynchronize(ev_dec[prev_cid & 1]);
-                std::memcpy(out_rgb.data() + static_cast<size_t>(prev_cursor) * frame_bytes,
-                            h_pinned_out, static_cast<size_t>(prev_got) * frame_bytes);
+                std::memcpy(out_rgb.data() + static_cast<size_t>(prev_cursor) * out_frame_bytes,
+                            h_pinned_out, static_cast<size_t>(prev_got) * out_frame_bytes);
                 auto now = std::chrono::steady_clock::now();
                 stats.push_back({prev_cid, prev_got, 0, 0, 0, std::chrono::duration<double, std::milli>(now - t_prev).count()});
             }
@@ -495,7 +525,7 @@ int main(int argc, char** argv) {
     const double e2e_fps = out_pix_total / std::max(total_s, 1e-6);
 
     if (!out_mp4.empty()) {
-        write_mp4_via_ffmpeg(out_mp4, out_rgb.data(), out_pix_total, width, height, fps);
+        write_mp4_via_ffmpeg(out_mp4, out_rgb.data(), out_pix_total, out_width, out_height, fps);
     }
 
     std::printf("\n=== LOXI-EDIT NATIVE C++/CUDA SUMMARY ===\n");
@@ -503,8 +533,12 @@ int main(int argc, char** argv) {
     std::printf("  \"gpu\": \"%s\",\n", prop.name);
     std::printf("  \"engine\": \"pure_cpp_cuda_fp8_%s\",\n", use_sage ? "sage_int8" : "fa2_bf16");
     std::printf("  \"vae_dim\": [%d, %d],\n", vae.enc_base_dim(), vae.dec_base_dim());
-    std::printf("  \"width\": %d,\n", width);
-    std::printf("  \"height\": %d,\n", height);
+    std::printf("  \"width\": %d,\n", out_width);
+    std::printf("  \"height\": %d,\n", out_height);
+    std::printf("  \"infer_width\": %d,\n", width);
+    std::printf("  \"infer_height\": %d,\n", height);
+    std::printf("  \"cas\": %.2f,\n", cas_strength);
+    std::printf("  \"cuda_graph\": %s,\n", use_cuda_graph ? "true" : "false");
     std::printf("  \"async_overlap\": %s,\n", async_overlap ? "true" : "false");
     std::printf("  \"frames\": %d,\n", out_pix_total);
     std::printf("  \"total_s\": %.3f,\n", total_s);
@@ -517,6 +551,8 @@ int main(int argc, char** argv) {
     if (vid_registered) cudaHostUnregister(vid_rgb.data());
     cudaFree(d_noise_all);
     cudaFreeHost(h_pinned_out);
+    if (d_post_tmp) cudaFree(d_post_tmp);
+    if (d_post_out) cudaFree(d_post_out);
     cudaFree(d_ref_pix); cudaFree(d_enc_pix); cudaFree(d_dec_pix);
     cudaFree(d_ref_lat); cudaFree(d_cond_tmp0); cudaFree(d_cond_tmp1);
     cudaFree(d_cond_lat[0]); cudaFree(d_cond_lat[1]);

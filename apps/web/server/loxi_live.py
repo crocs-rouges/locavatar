@@ -22,16 +22,19 @@ ALLOWED_PRESET_FILES = {
     "input.mp4",
     "reference.png",
     "reference.jpg",
+    "output_480_rt.mp4",
     "output_384.mp4",
     "output_480.mp4",
     "output_320.mp4",
     "native_cpp.mp4",
 }
 
-RESOLUTION_BUCKETS: dict[str, tuple[int, int]] = {
-    "384x672": (384, 672),
-    "480x832": (480, 832),
-    "320x576": (320, 576),
+# Each resolution bucket maps to (infer_w, infer_h, out_w, out_h, cas_strength)
+RESOLUTION_BUCKETS: dict[str, tuple[int, int, int, int, float]] = {
+    "480p_rt": (368, 640, 480, 832, 0.38),
+    "384x672": (384, 672, 384, 672, 0.0),
+    "480x832": (480, 832, 480, 832, 0.0),
+    "320x576": (320, 576, 320, 576, 0.0),
 }
 
 
@@ -147,7 +150,12 @@ class LoxiSwapService:
             m = meta_by_id.get(cid, {})
             cached_outputs: dict[str, str] = {}
             cached_metrics_by_res: dict[str, Any] = {}
-            for key, fname in (("384x672", "output_384.mp4"), ("480x832", "output_480.mp4"), ("320x576", "output_320.mp4")):
+            for key, fname in (
+                ("480p_rt", "output_480_rt.mp4"),
+                ("384x672", "output_384.mp4"),
+                ("480x832", "output_480.mp4"),
+                ("320x576", "output_320.mp4"),
+            ):
                 if (cdir / fname).is_file():
                     cached_outputs[key] = f"/api/swap/asset/{cid}/{fname}"
                 jpath = cdir / fname.replace(".mp4", ".json")
@@ -178,7 +186,7 @@ class LoxiSwapService:
             "repo_url": "https://github.com/locraftapp/locavatar",
             "upstream_url": "https://github.com/Soul-AILab/Loxi-Edit",
             "resolutions": list(RESOLUTION_BUCKETS.keys()),
-            "default_resolution": "384x672",
+            "default_resolution": "480p_rt",
             "presets": self.list_presets(),
             "last_metrics": self.last_metrics,
         })
@@ -227,10 +235,10 @@ class LoxiSwapService:
 
         preset_id = fields.get("preset_id", "")
         ref_preset_id = fields.get("ref_preset_id", preset_id)
-        resolution = fields.get("resolution", "384x672")
+        resolution = fields.get("resolution", "480p_rt")
         if resolution not in RESOLUTION_BUCKETS:
-            resolution = "384x672"
-        width, height = RESOLUTION_BUCKETS[resolution]
+            resolution = "480p_rt"
+        width, height, out_width, out_height, cas_strength = RESOLUTION_BUCKETS[resolution]
         max_frames = max(9, min(330, int(fields.get("max_frames", "125") or "125")))
         use_cached = fields.get("use_cached", "0") == "1"
 
@@ -271,7 +279,12 @@ class LoxiSwapService:
             raise web.HTTPBadRequest(text="Provide either a ref_preset_id or uploaded reference character image.")
 
         # Optional cached fast-path for unmodified presets
-        res_fname = {"384x672": "output_384.mp4", "480x832": "output_480.mp4", "320x576": "output_320.mp4"}[resolution]
+        res_fname = {
+            "480p_rt": "output_480_rt.mp4",
+            "384x672": "output_384.mp4",
+            "480x832": "output_480.mp4",
+            "320x576": "output_320.mp4",
+        }[resolution]
         if (
             use_cached
             and not video_bytes
@@ -312,6 +325,9 @@ class LoxiSwapService:
                     "--ref-image", str(in_ref),
                     "--width", str(width),
                     "--height", str(height),
+                    "--out-width", str(out_width),
+                    "--out-height", str(out_height),
+                    "--cas", f"{cas_strength:.2f}",
                     "--max-frames", str(max_frames),
                     "--warmup", "1",
                     "--out-mp4", str(out_mp4),

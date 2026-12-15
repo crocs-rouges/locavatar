@@ -321,6 +321,96 @@ __global__ void f32_to_bf16_kernel(const float* __restrict__ in, __nv_bfloat16* 
     if (i < numel) out[i] = __float2bfloat16(in[i]);
 }
 
+__device__ __forceinline__ float catmull_rom_w(float x) {
+    x = fabsf(x);
+    if (x < 1.0f) return (1.5f * x - 2.5f) * x * x + 1.0f;
+    if (x < 2.0f) return ((-0.5f * x + 2.5f) * x - 4.0f) * x + 2.0f;
+    return 0.0f;
+}
+
+__global__ void bicubic_upscale_u8_kernel(
+    const uint8_t* __restrict__ in, uint8_t* __restrict__ out,
+    int T, int H_in, int W_in, int H_out, int W_out) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int t = blockIdx.z;
+    if (x >= W_out || y >= H_out || t >= T) return;
+
+    const float sx = (static_cast<float>(x) + 0.5f) * (static_cast<float>(W_in) / static_cast<float>(W_out)) - 0.5f;
+    const float sy = (static_cast<float>(y) + 0.5f) * (static_cast<float>(H_in) / static_cast<float>(H_out)) - 0.5f;
+    const int ix = static_cast<int>(floorf(sx));
+    const int iy = static_cast<int>(floorf(sy));
+    const float fx = sx - static_cast<float>(ix);
+    const float fy = sy - static_cast<float>(iy);
+
+    float wx[4], wy[4];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        wx[k] = catmull_rom_w(fx - static_cast<float>(k - 1));
+        wy[k] = catmull_rom_w(fy - static_cast<float>(k - 1));
+    }
+
+    const uint8_t* frame_in = in + static_cast<int64_t>(t) * H_in * W_in * 3;
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    #pragma unroll
+    for (int dy = 0; dy < 4; ++dy) {
+        const int py = min(max(iy + dy - 1, 0), H_in - 1);
+        const float w_y = wy[dy];
+        const uint8_t* row = frame_in + static_cast<int64_t>(py) * W_in * 3;
+        #pragma unroll
+        for (int dx = 0; dx < 4; ++dx) {
+            const int px = min(max(ix + dx - 1, 0), W_in - 1);
+            const float w = w_y * wx[dx];
+            const uint8_t* p = row + px * 3;
+            r += w * static_cast<float>(p[0]);
+            g += w * static_cast<float>(p[1]);
+            b += w * static_cast<float>(p[2]);
+        }
+    }
+    uint8_t* dst = out + (static_cast<int64_t>(t) * H_out * W_out + static_cast<int64_t>(y) * W_out + x) * 3;
+    dst[0] = static_cast<uint8_t>(min(max(static_cast<int>(r + 0.5f), 0), 255));
+    dst[1] = static_cast<uint8_t>(min(max(static_cast<int>(g + 0.5f), 0), 255));
+    dst[2] = static_cast<uint8_t>(min(max(static_cast<int>(b + 0.5f), 0), 255));
+}
+
+// AMD FidelityFX Contrast Adaptive Sharpening (5-tap cross, zero ringing/halo!)
+__global__ void cas_sharpen_u8_kernel(
+    const uint8_t* __restrict__ in, uint8_t* __restrict__ out,
+    int T, int H, int W, float peak) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    const int t = blockIdx.z;
+    if (x >= W || y >= H || t >= T) return;
+
+    const uint8_t* fr = in + static_cast<int64_t>(t) * H * W * 3;
+    const int xm = max(x - 1, 0), xp = min(x + 1, W - 1);
+    const int ym = max(y - 1, 0), yp = min(y + 1, H - 1);
+
+    const uint8_t* pe = fr + (static_cast<int64_t>(y) * W + x) * 3;
+    const uint8_t* pb = fr + (static_cast<int64_t>(ym) * W + x) * 3;
+    const uint8_t* ph = fr + (static_cast<int64_t>(yp) * W + x) * 3;
+    const uint8_t* pd = fr + (static_cast<int64_t>(y) * W + xm) * 3;
+    const uint8_t* pf = fr + (static_cast<int64_t>(y) * W + xp) * 3;
+
+    uint8_t* dst = out + (static_cast<int64_t>(t) * H * W + static_cast<int64_t>(y) * W + x) * 3;
+    constexpr float inv255 = 1.0f / 255.0f;
+    #pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        const float e = static_cast<float>(pe[c]) * inv255;
+        const float b = static_cast<float>(pb[c]) * inv255;
+        const float h = static_cast<float>(ph[c]) * inv255;
+        const float d = static_cast<float>(pd[c]) * inv255;
+        const float f = static_cast<float>(pf[c]) * inv255;
+        const float mn = fminf(e, fminf(fminf(b, h), fminf(d, f)));
+        const float mx = fmaxf(e, fmaxf(fmaxf(b, h), fmaxf(d, f)));
+        const float amp = sqrtf(fminf(mn, 1.0f - mx) / fmaxf(mx, 1e-5f));
+        const float w = amp * peak;
+        const float v = (e + w * (b + h + d + f)) / (1.0f + 4.0f * w);
+        const int iv = static_cast<int>(fminf(fmaxf(v, 0.0f), 1.0f) * 255.0f + 0.5f);
+        dst[c] = static_cast<uint8_t>(iv);
+    }
+}
+
 }  // namespace
 
 void vae21_u8_to_ndhwc(const uint8_t* rgb_u8, __nv_bfloat16* out_ndhwc, int T, int H, int W, cudaStream_t stream) {
@@ -417,6 +507,30 @@ void vae21_softmax_inplace_f32(float* scores, int rows, int cols, float scale, c
 
 void vae21_f32_to_bf16(const float* in, __nv_bfloat16* out, int64_t numel, cudaStream_t stream) {
     f32_to_bf16_kernel<<<static_cast<int>((numel + 255) / 256), 256, 0, stream>>>(in, out, numel);
+}
+
+void vae21_bicubic_cas_u8(
+    const uint8_t* in_rgb_u8, uint8_t* tmp_rgb_u8, uint8_t* out_rgb_u8,
+    int T, int H_in, int W_in, int H_out, int W_out,
+    float cas_strength, cudaStream_t stream) {
+    const dim3 block(16, 16, 1);
+    const dim3 grid((W_out + 15) / 16, (H_out + 15) / 16, T);
+    const bool do_up = (H_out != H_in || W_out != W_in);
+    const bool do_cas = (cas_strength > 1e-4f);
+    if (do_up && do_cas) {
+        bicubic_upscale_u8_kernel<<<grid, block, 0, stream>>>(in_rgb_u8, tmp_rgb_u8, T, H_in, W_in, H_out, W_out);
+        const float clamped = fminf(fmaxf(cas_strength, 0.0f), 1.0f);
+        const float peak = -1.0f / (8.0f - 3.0f * clamped);
+        cas_sharpen_u8_kernel<<<grid, block, 0, stream>>>(tmp_rgb_u8, out_rgb_u8, T, H_out, W_out, peak);
+    } else if (do_up) {
+        bicubic_upscale_u8_kernel<<<grid, block, 0, stream>>>(in_rgb_u8, out_rgb_u8, T, H_in, W_in, H_out, W_out);
+    } else if (do_cas) {
+        const float clamped = fminf(fmaxf(cas_strength, 0.0f), 1.0f);
+        const float peak = -1.0f / (8.0f - 3.0f * clamped);
+        cas_sharpen_u8_kernel<<<grid, block, 0, stream>>>(in_rgb_u8, out_rgb_u8, T, H_out, W_out, peak);
+    } else if (in_rgb_u8 != out_rgb_u8) {
+        cudaMemcpyAsync(out_rgb_u8, in_rgb_u8, static_cast<size_t>(T) * H_out * W_out * 3, cudaMemcpyDeviceToDevice, stream);
+    }
 }
 
 }  // namespace loxi

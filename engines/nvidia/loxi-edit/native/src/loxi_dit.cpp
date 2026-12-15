@@ -50,6 +50,10 @@ LoxiDiT::~LoxiDiT() {
 }
 
 void LoxiDiT::free_workspace() {
+    if (steady_graph_exec_) {
+        cudaGraphExecDestroy(steady_graph_exec_);
+        steady_graph_exec_ = nullptr;
+    }
     for (void* p : owned_ws_ptrs_) cudaFree(p);
     owned_ws_ptrs_.clear();
     for (int s = 0; s < 2; ++s) {
@@ -304,6 +308,11 @@ void LoxiDiT::prepare(int lat_h, int lat_w, cudaStream_t stream) {
     buf_lse_ = alloc_dev<float>(static_cast<size_t>(kNumHeads) * max_q_round, owned_ws_ptrs_);
     sage_ws_.ensure(kNumHeads, max_q_tok, max_kv_tok);
 
+    buf_g_cond_ = alloc_dev<__nv_bfloat16>(one_lat_elems, owned_ws_ptrs_);
+    buf_g_noise0_ = alloc_dev<__nv_bfloat16>(one_lat_elems, owned_ws_ptrs_);
+    for (int i = 0; i < 4; ++i) buf_g_eps_[i] = alloc_dev<__nv_bfloat16>(one_lat_elems, owned_ws_ptrs_);
+    buf_g_clean_ = alloc_dev<__nv_bfloat16>(one_lat_elems, owned_ws_ptrs_);
+
     reset_kv_cache(stream);
 }
 
@@ -505,47 +514,78 @@ void LoxiDiT::run_chunk(
     const size_t hw = static_cast<size_t>(lat_h_) * lat_w_;
     const size_t lat_elems = static_cast<size_t>(kInDim) * f * hw;
 
-    // Copy initial noise -> buf_lat_cur_ [16, f, H, W]
-    cudaMemcpyAsync(buf_lat_cur_, noise0, lat_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
+    auto run_body = [&](const __nv_bfloat16* c_lat, const __nv_bfloat16* n0,
+                        const __nv_bfloat16* const eps4[4], __nv_bfloat16* c_out) {
+        // Copy initial noise -> buf_lat_cur_ [16, f, H, W]
+        cudaMemcpyAsync(buf_lat_cur_, n0, lat_elems * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream);
 
-    // Helper: pack/extract channel-first [16, F_dst, H, W] slice along F!
-    auto pack_f_slice = [&](__nv_bfloat16* dst_cfhw, int F_dst, int f_off, const __nv_bfloat16* src_cfhw, int F_src) {
-        const size_t row_bytes = static_cast<size_t>(F_src) * hw * sizeof(__nv_bfloat16);
-        const size_t dst_pitch = static_cast<size_t>(F_dst) * hw * sizeof(__nv_bfloat16);
-        cudaMemcpy2DAsync(
-            dst_cfhw + static_cast<size_t>(f_off) * hw, dst_pitch,
-            src_cfhw, row_bytes, row_bytes, kInDim, cudaMemcpyDeviceToDevice, stream);
-    };
-    auto extract_f_slice = [&](const __nv_bfloat16* src_cfhw, int F_src, int f_off, __nv_bfloat16* dst_cfhw, int F_dst) {
-        const size_t row_bytes = static_cast<size_t>(F_dst) * hw * sizeof(__nv_bfloat16);
-        const size_t src_pitch = static_cast<size_t>(F_src) * hw * sizeof(__nv_bfloat16);
-        cudaMemcpy2DAsync(
-            dst_cfhw, row_bytes,
-            src_cfhw + static_cast<size_t>(f_off) * hw, src_pitch, row_bytes, kInDim, cudaMemcpyDeviceToDevice, stream);
+        // Helper: pack/extract channel-first [16, F_dst, H, W] slice along F!
+        auto pack_f_slice = [&](__nv_bfloat16* dst_cfhw, int F_dst, int f_off, const __nv_bfloat16* src_cfhw, int F_src) {
+            const size_t row_bytes = static_cast<size_t>(F_src) * hw * sizeof(__nv_bfloat16);
+            const size_t dst_pitch = static_cast<size_t>(F_dst) * hw * sizeof(__nv_bfloat16);
+            cudaMemcpy2DAsync(
+                dst_cfhw + static_cast<size_t>(f_off) * hw, dst_pitch,
+                src_cfhw, row_bytes, row_bytes, kInDim, cudaMemcpyDeviceToDevice, stream);
+        };
+        auto extract_f_slice = [&](const __nv_bfloat16* src_cfhw, int F_src, int f_off, __nv_bfloat16* dst_cfhw, int F_dst) {
+            const size_t row_bytes = static_cast<size_t>(F_dst) * hw * sizeof(__nv_bfloat16);
+            const size_t src_pitch = static_cast<size_t>(F_src) * hw * sizeof(__nv_bfloat16);
+            cudaMemcpy2DAsync(
+                dst_cfhw, row_bytes,
+                src_cfhw + static_cast<size_t>(f_off) * hw, src_pitch, row_bytes, kInDim, cudaMemcpyDeviceToDevice, stream);
+        };
+
+        // Pack static slots of buf_inp_cfhw_ (ref & cond)
+        if (cid == 0) {
+            pack_f_slice(buf_inp_cfhw_, 5, 0, ref_lat, 1);
+            pack_f_slice(buf_inp_cfhw_, 5, 3, c_lat, 2);
+        } else {
+            pack_f_slice(buf_inp_cfhw_, 2, 1, c_lat, 1);
+        }
+
+        const int lat_f_off = (cid == 0) ? 1 : 0;
+
+        for (int i = 0; i < 4; ++i) {
+            pack_f_slice(buf_inp_cfhw_, f_total, lat_f_off, buf_lat_cur_, f);
+            forward_step(i, start_idx, f_total, buf_inp_cfhw_, buf_npred_cfhw_, use_sage_attn, stream);
+
+            // Extract noise_pred slice & Euler flow step -> buf_lat_cur_ (or c_out on final step i==3)
+            extract_f_slice(buf_npred_cfhw_, f_total, lat_f_off, buf_tmp_, f);
+            __nv_bfloat16* dst = (i == 3) ? c_out : buf_lat_cur_;
+            launch_flow_step_bf16(
+                buf_lat_cur_, buf_tmp_, eps4[i], dst,
+                kTimesteps[i] / 1000.0f, kTimesteps[i + 1] / 1000.0f,
+                static_cast<int64_t>(lat_elems), stream);
+        }
     };
 
-    // Pack static slots of buf_inp_cfhw_ (ref & cond)
-    if (cid == 0) {
-        pack_f_slice(buf_inp_cfhw_, 5, 0, ref_lat, 1);
-        pack_f_slice(buf_inp_cfhw_, 5, 3, cond_lat, 2);
-    } else {
-        pack_f_slice(buf_inp_cfhw_, 2, 1, cond_lat, 1);
+    if (start_idx == 6 && use_cuda_graph_ && std::getenv("LOXI_PROFILE") == nullptr) {
+        if (steady_graph_exec_ != nullptr && steady_graph_sage_ != use_sage_attn) {
+            cudaGraphExecDestroy(steady_graph_exec_);
+            steady_graph_exec_ = nullptr;
+        }
+        const size_t lat_bytes = lat_elems * sizeof(__nv_bfloat16);
+        cudaMemcpyAsync(buf_g_cond_, cond_lat, lat_bytes, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(buf_g_noise0_, noise0, lat_bytes, cudaMemcpyDeviceToDevice, stream);
+        for (int i = 0; i < 4; ++i) {
+            cudaMemcpyAsync(buf_g_eps_[i], eps_steps[i], lat_bytes, cudaMemcpyDeviceToDevice, stream);
+        }
+        if (steady_graph_exec_ == nullptr) {
+            cudaGraph_t graph = nullptr;
+            cuda_check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "cudaStreamBeginCapture");
+            const __nv_bfloat16* const geps[4] = {buf_g_eps_[0], buf_g_eps_[1], buf_g_eps_[2], buf_g_eps_[3]};
+            run_body(buf_g_cond_, buf_g_noise0_, geps, buf_g_clean_);
+            cuda_check(cudaStreamEndCapture(stream, &graph), "cudaStreamEndCapture");
+            cuda_check(cudaGraphInstantiate(&steady_graph_exec_, graph, nullptr, nullptr, 0), "cudaGraphInstantiate");
+            cudaGraphDestroy(graph);
+            steady_graph_sage_ = use_sage_attn;
+        }
+        cuda_check(cudaGraphLaunch(steady_graph_exec_, stream), "cudaGraphLaunch");
+        cudaMemcpyAsync(clean_out, buf_g_clean_, lat_bytes, cudaMemcpyDeviceToDevice, stream);
+        return;
     }
 
-    const int lat_f_off = (cid == 0) ? 1 : 0;
-
-    for (int i = 0; i < 4; ++i) {
-        pack_f_slice(buf_inp_cfhw_, f_total, lat_f_off, buf_lat_cur_, f);
-        forward_step(i, start_idx, f_total, buf_inp_cfhw_, buf_npred_cfhw_, use_sage_attn, stream);
-
-        // Extract noise_pred slice & Euler flow step -> buf_lat_cur_ (or clean_out on final step i==3)
-        extract_f_slice(buf_npred_cfhw_, f_total, lat_f_off, buf_tmp_, f);
-        __nv_bfloat16* dst = (i == 3) ? clean_out : buf_lat_cur_;
-        launch_flow_step_bf16(
-            buf_lat_cur_, buf_tmp_, eps_steps[i], dst,
-            kTimesteps[i] / 1000.0f, kTimesteps[i + 1] / 1000.0f,
-            static_cast<int64_t>(lat_elems), stream);
-    }
+    run_body(cond_lat, noise0, eps_steps, clean_out);
 }
 
 }  // namespace loxi

@@ -69,4 +69,10 @@ void vae21_unnorm_cfhw_to_ndhwc(const __nv_bfloat16* in_16ch_cfhw, __nv_bfloat16
 void vae21_softmax_inplace_f32(float* scores, int rows, int cols, float scale, cudaStream_t stream);
 void vae21_f32_to_bf16(const float* in, __nv_bfloat16* out, int64_t numel, cudaStream_t stream);
 
+// Real-time GPU 1.25x (or arbitrary) Catmull-Rom Bicubic upscale + AMD FidelityFX CAS sharpening on RGB uint8 frames
+void vae21_bicubic_cas_u8(
+    const uint8_t* in_rgb_u8, uint8_t* tmp_rgb_u8, uint8_t* out_rgb_u8,
+    int T, int H_in, int W_in, int H_out, int W_out,
+    float cas_strength, cudaStream_t stream);
+
 }  // namespace loxi

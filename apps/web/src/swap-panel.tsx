@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, Columns2, ExternalLink, Film, Gauge, Play, Sparkles, Upload, Users } from 'lucide-react';
 
 type Language = 'zh' | 'en';
-type ResolutionKey = '384x672' | '480x832' | '320x576';
+type ResolutionKey = '480p_rt' | '384x672' | '480x832' | '320x576';
 
 export type SwapMetrics = {
   gpu?: string;
@@ -49,9 +49,10 @@ const swapCopy = {
     uploadRef: '上传人物图',
     resLabel: '推理分辨率（Full 96-ch Wan2.1 解码器）',
     resLabels: {
-      '384x672': '384×672（24 FPS 实时）',
-      '480x832': '480×832（480p 高清）',
-      '320x576': '320×576（33 FPS 极速）',
+      '480p_rt': '480×832（25+ FPS 实时 · 368→480 FullDec+CAS）',
+      '384x672': '384×672（23.5 FPS 原生）',
+      '480x832': '480×832（15 FPS 原生 480p）',
+      '320x576': '320×576（34 FPS 极速）',
     } as Record<ResolutionKey, string>,
     runLive: '开始实时换人（C++/CUDA）',
     running: '正在实时换人生成…',
@@ -76,9 +77,10 @@ const swapCopy = {
     uploadRef: 'Upload Character',
     resLabel: 'Resolution (Full 96-ch Wan2.1 Decoder)',
     resLabels: {
-      '384x672': '384×672 (24 FPS Real-Time)',
-      '480x832': '480×832 (480p HD)',
-      '320x576': '320×576 (33 FPS Fast)',
+      '480p_rt': '480×832 (25+ FPS Real-Time · 368→480 FullDec+CAS)',
+      '384x672': '384×672 (23.5 FPS Native)',
+      '480x832': '480×832 (15 FPS Native 480p)',
+      '320x576': '320×576 (34 FPS Fast)',
     } as Record<ResolutionKey, string>,
     runLive: 'Run Live Character Swap (C++/CUDA)',
     running: 'Generating real-time character swap…',
@@ -103,7 +105,7 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
   const [status, setStatus] = useState<SwapStatus | null>(null);
   const [selectedPresetId, setSelectedPresetId] = useState<string>('');
   const [refPresetId, setRefPresetId] = useState<string>('');
-  const [resolution, setResolution] = useState<ResolutionKey>('384x672');
+  const [resolution, setResolution] = useState<ResolutionKey>('480p_rt');
   const [customVideo, setCustomVideo] = useState<File | null>(null);
   const [customVideoUrl, setCustomVideoUrl] = useState<string>('');
   const [customRef, setCustomRef] = useState<File | null>(null);
@@ -129,7 +131,7 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
       .then((data: SwapStatus) => {
         if (!alive) return;
         setStatus(data);
-        const defRes = data.default_resolution || '384x672';
+        const defRes = data.default_resolution || '480p_rt';
         setResolution(defRes);
         if (data.presets.length > 0) {
           const first = data.presets[0];
@@ -350,7 +352,7 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
               disabled={running}
               onChange={e => changeResolution(e.target.value as ResolutionKey)}
             >
-              {(['384x672', '480x832', '320x576'] as ResolutionKey[]).map(rk => (
+              {(['480p_rt', '384x672', '480x832', '320x576'] as ResolutionKey[]).map(rk => (
                 <option key={rk} value={rk}>{t.resLabels[rk]}</option>
               ))}
             </select>

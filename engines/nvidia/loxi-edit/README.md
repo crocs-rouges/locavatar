@@ -25,7 +25,8 @@ Standalone pure **C++20 / CUDA 12.8** native streaming video character-replaceme
 | Official PyTorch BF16 (1 GPU) | `480×832` | `(96, 96)` | `4.77 fps` | `4.77 fps` | `838.4 ms` | `22.61 GiB` | Reference |
 | **Native C++/CUDA FP8 + Sage INT8** | **`480×832`** | `(96, 96)` | **`12.70 fps`** | `12.30 fps` | `315.0 ms` | **`16.11 GiB`** | `DiT SNR 17.4–19.3 dB` / `PSNR 24.8–26.8 dB` |
 | **Native C++/CUDA FP8 + Sage INT8** | **`480×832`** | `(24, 96)` | **`14.79 fps`** | `14.34 fps` | `270.4 ms` | **`15.62 GiB`** | Visually identical (Full 96-ch Dec) |
-| **Native C++/CUDA FP8 + Sage INT8** | **`384×672`** | `(24, 96)` | **`23.08 fps`** | `22.48 fps` | `173.3 ms` | **`11.35 GiB`** | Real-time interactive HD (Full 96-ch Dec) |
+| **Native C++/CUDA FP8 + Sage INT8 (Route A)** | **`480×832` (`368×640`→`480×832` CAS)** | `(24, 96)` | **`25.20 fps`** | **`24.57 fps`** | **`158.7 ms`** | **`10.84 GiB`** | **Real-time `>24 FPS` 480p (Full 96-ch Dec + CUDA Graph + GPU Bicubic+CAS)** |
+| **Native C++/CUDA FP8 + Sage INT8** | **`384×672`** | `(24, 96)` | **`23.27 fps`** | `22.67 fps` | `171.9 ms` | **`11.35 GiB`** | Native 384p HD (Full 96-ch Dec) |
 | **Native C++/CUDA FP8 + Sage INT8** | **`320×576`** | `(24, 96)` | **`33.88 fps`** | `32.83 fps` | `118.1 ms` | **`9.62 GiB`** | Ultra-fast `>33 FPS` real-time (Full 96-ch Dec) |
 
 ## 1. Export Pre-Quantized FP8 + Pure Safetensors Pack (`2.83 GiB`)
@@ -74,7 +75,10 @@ cmake --build build-loxi-sm120 --target loxi_native -j "$(nproc)"
 Key flags:
 - `--vae <path>`: use the same VAE for both encoder and decoder (e.g. `wan21_vae_bf16.safetensors`).
 - `--vae-enc <path> --vae-dec <path>`: hybrid VAE mode (`lightvaew2_1` encoder + full `wan21` 96-ch decoder).
+- `--width W --height H`: latent inference resolution (multiples of 16).
+- `--out-width W --out-height H --cas <0..1>`: optional GPU Catmull-Rom Bicubic upscale + AMD FidelityFX CAS sharpening (`< 0.25 ms` on `vae_stream`), e.g. `--width 368 --height 640 --out-width 480 --out-height 832 --cas 0.38` for `>25 FPS` real-time `480×832` output with Full 96-ch decoding.
 - `--no-sage`: switch self-attention from SageAttention INT8 to BF16 FlashAttention-2.
+- `--no-graph`: disable steady-state CUDA Graph capture/replay (`cid >= 5`).
 - `--no-overlap`: run serial per-chunk timing (`enc` / `dit` / `dec` breakdown).
 - `--verify-parity <parity_ref.safetensors>`: verify bit-deterministic DiT SNR & decoded PSNR against PyTorch BF16 reference.
 

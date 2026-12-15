@@ -76,6 +76,7 @@ public:
     void load(const std::string& high_fp8_path, const std::string& low_fp8_path, cudaStream_t stream);
     void prepare(int lat_h, int lat_w, cudaStream_t stream);
     void reset_kv_cache(cudaStream_t stream);
+    void set_use_cuda_graph(bool enable) { use_cuda_graph_ = enable; }
 
     // Run all 4 denoising steps for one chunk:
     // - cid == 0: start_idx=0, f=2; ref_lat=[16,1,H,W], cond_lat=[16,2,H,W], noise0=[16,2,H,W], eps[0..3]=[16,2,H,W], clean_out=[16,2,H,W]
@@ -155,6 +156,15 @@ private:
 
     std::vector<void*> owned_weight_ptrs_;
     std::vector<void*> owned_ws_ptrs_;
+
+    // Fixed I/O buffers & captured CUDA Graph for steady-state chunks (start_idx == 6, cid >= 5)
+    __nv_bfloat16* buf_g_cond_ = nullptr;
+    __nv_bfloat16* buf_g_noise0_ = nullptr;
+    __nv_bfloat16* buf_g_eps_[4] = {nullptr, nullptr, nullptr, nullptr};
+    __nv_bfloat16* buf_g_clean_ = nullptr;
+    cudaGraphExec_t steady_graph_exec_ = nullptr;
+    bool steady_graph_sage_ = true;
+    bool use_cuda_graph_ = true;
 };
 
 }  // namespace loxi
