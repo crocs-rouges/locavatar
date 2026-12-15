@@ -122,6 +122,7 @@ private:
     std::vector<__nv_bfloat16*> shared_v_[2];
     std::vector<__nv_bfloat16*> sink_even_k_[2];
     std::vector<__nv_bfloat16*> sink_even_v_[2];
+    std::vector<__nv_bfloat16*> sink_odd_v_[2];
 
     // Prebuilt RoPE tables for start_idx in {0, 2, 3, 4, 5} (start_idx=6 reuses 5)
     struct RopePair {

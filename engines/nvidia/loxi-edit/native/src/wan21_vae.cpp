@@ -349,7 +349,8 @@ struct Wan21Vae::Impl {
         return p;
     }
 
-    void run_conv3d_raw(const ManagedBuf& in, const ConvWeight& cw, ManagedBuf& out, int st, int py, int px, cudaStream_t stream) {
+    void run_conv3d_raw(const ManagedBuf& in, const ConvWeight& cw, ManagedBuf& out, int st, int py, int px,
+                        cudaStream_t stream, bool apply_bias = true) {
         if (cw.kT == 1 && cw.kH == 1 && cw.kW == 1 && st == 1 && py == 0 && px == 0) {
             gemm_1x1(in.ptr, cw, out.ptr, in.T * in.H * in.W, stream);
             return;
@@ -360,7 +361,7 @@ struct Wan21Vae::Impl {
         const float alpha = 1.0f, beta = 0.0f;
         cudnn_check(cudnnConvolutionForward(cudnn, &alpha, p->x_desc, in.ptr, p->w_desc, cw.w,
                                             p->c_desc, p->algo, cudnn_ws, p->ws_bytes, &beta, p->y_desc, out.ptr), "conv3d");
-        if (cw.b) vae21_add_bias_ndhwc(out.ptr, cw.b, out.T * out.H * out.W, out.C, stream);
+        if (apply_bias && cw.b) vae21_add_bias_ndhwc(out.ptr, cw.b, out.T * out.H * out.W, out.C, stream);
     }
 
     void run_conv2d(const ManagedBuf& in, const std::string& name, ManagedBuf& out, int stride, int pad, cudaStream_t stream) {
@@ -378,7 +379,7 @@ struct Wan21Vae::Impl {
     ManagedBuf run_causal_conv3d(
         const ManagedBuf& x, const std::string& name,
         std::vector<FeatCacheSlot>& cache, int& idx,
-        int pad_t, int pad_h, int pad_w, int stride_t, cudaStream_t stream) {
+        int pad_t, int pad_h, int pad_w, int stride_t, cudaStream_t stream, bool apply_bias = true) {
         const auto& cw = convs.at(name);
         const int left_pad = 2 * pad_t;
         auto& slot = cache[idx++];
@@ -434,7 +435,7 @@ struct Wan21Vae::Impl {
 
         const int out_T = (T_pad - cw.kT) / stride_t + 1;
         ManagedBuf out(pool, out_T, x.H, x.W, cw.Cout);
-        run_conv3d_raw(x_cat, cw, out, stride_t, pad_h, pad_w, stream);
+        run_conv3d_raw(x_cat, cw, out, stride_t, pad_h, pad_w, stream, apply_bias);
         return out;
     }
 
@@ -442,18 +443,21 @@ struct Wan21Vae::Impl {
                             std::vector<FeatCacheSlot>& cache, int& idx, cudaStream_t stream) {
         ManagedBuf h(pool, x.T, x.H, x.W, x.C);
         vae21_rms_norm_ndhwc(x.ptr, gammas.at(prefix + ".residual.0"), h.ptr, x.T * x.H * x.W, x.C, true, stream);
-        h = run_causal_conv3d(h, prefix + ".residual.2", cache, idx, 1, 1, 1, 1, stream);
+        const std::string c1_name = prefix + ".residual.2";
+        const std::string c2_name = prefix + ".residual.6";
+        h = run_causal_conv3d(h, c1_name, cache, idx, 1, 1, 1, 1, stream, /*apply_bias=*/false);
 
         ManagedBuf h2(pool, h.T, h.H, h.W, h.C);
-        vae21_rms_norm_ndhwc(h.ptr, gammas.at(prefix + ".residual.3"), h2.ptr, h.T * h.H * h.W, h.C, true, stream);
-        h2 = run_causal_conv3d(h2, prefix + ".residual.6", cache, idx, 1, 1, 1, 1, stream);
+        vae21_bias_rms_norm_ndhwc(h.ptr, convs.at(c1_name).b, gammas.at(prefix + ".residual.3"),
+                                  h2.ptr, h.T * h.H * h.W, h.C, true, stream);
+        h2 = run_causal_conv3d(h2, c2_name, cache, idx, 1, 1, 1, 1, stream, /*apply_bias=*/false);
 
         if (convs.count(prefix + ".shortcut")) {
             ManagedBuf sc(pool, x.T, x.H, x.W, h2.C);
             gemm_1x1(x.ptr, convs.at(prefix + ".shortcut"), sc.ptr, x.T * x.H * x.W, stream);
-            vae21_add_inplace_bf16(h2.ptr, sc.ptr, h2.numel(), stream);
+            vae21_add_bias_and_res_ndhwc(h2.ptr, convs.at(c2_name).b, sc.ptr, h2.T * h2.H * h2.W, h2.C, stream);
         } else {
-            vae21_add_inplace_bf16(h2.ptr, x.ptr, h2.numel(), stream);
+            vae21_add_bias_and_res_ndhwc(h2.ptr, convs.at(c2_name).b, x.ptr, h2.T * h2.H * h2.W, h2.C, stream);
         }
         return h2;
     }

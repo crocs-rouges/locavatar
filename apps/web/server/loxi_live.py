@@ -31,7 +31,7 @@ ALLOWED_PRESET_FILES = {
 
 # Each resolution bucket maps to (infer_w, infer_h, out_w, out_h, cas_strength)
 RESOLUTION_BUCKETS: dict[str, tuple[int, int, int, int, float]] = {
-    "480p_rt": (368, 640, 480, 832, 0.38),
+    "480p_rt": (384, 672, 480, 832, 0.38),
     "384x672": (384, 672, 384, 672, 0.0),
     "480x832": (480, 832, 480, 832, 0.0),
     "320x576": (320, 576, 320, 576, 0.0),

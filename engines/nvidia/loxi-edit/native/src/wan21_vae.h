@@ -57,7 +57,11 @@ void vae21_u8_to_ndhwc(const uint8_t* rgb_u8, __nv_bfloat16* out_ndhwc, int T, i
 void vae21_ndhwc_to_u8(const __nv_bfloat16* in_ndhwc, uint8_t* rgb_u8, int T, int H, int W, cudaStream_t stream);
 void vae21_rms_norm_ndhwc(const __nv_bfloat16* x, const __nv_bfloat16* gamma, __nv_bfloat16* out,
                           int N_pix, int C, bool apply_silu, cudaStream_t stream);
+void vae21_bias_rms_norm_ndhwc(const __nv_bfloat16* x, const __nv_bfloat16* bias, const __nv_bfloat16* gamma,
+                               __nv_bfloat16* out, int N_pix, int C, bool apply_silu, cudaStream_t stream);
 void vae21_add_inplace_bf16(__nv_bfloat16* dst, const __nv_bfloat16* src, int64_t numel, cudaStream_t stream);
+void vae21_add_bias_and_res_ndhwc(__nv_bfloat16* dst, const __nv_bfloat16* bias, const __nv_bfloat16* res,
+                                  int N_pix, int C, cudaStream_t stream);
 void vae21_add_bias_ndhwc(__nv_bfloat16* x, const __nv_bfloat16* bias, int N_pix, int C, cudaStream_t stream);
 void vae21_pad_spatial_0101_ndhwc(const __nv_bfloat16* in, __nv_bfloat16* out, int T, int H, int W, int C, cudaStream_t stream);
 void vae21_upsample_nearest2d_ndhwc(const __nv_bfloat16* in, __nv_bfloat16* out, int T, int H, int W, int C, cudaStream_t stream);

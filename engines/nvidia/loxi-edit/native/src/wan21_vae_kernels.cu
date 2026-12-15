@@ -25,6 +25,84 @@ __global__ void ndhwc_to_u8_kernel(const __nv_bfloat16* __restrict__ in, uint8_t
 
 // Wan2.1 RMS_norm: F.normalize(x, dim=-1) * sqrt(C) * gamma
 // 1-pass register-resident bfloat162 (128-byte cache-line coalesced per warp, zero second DRAM read!)
+// Fused add_bias + Wan2.1 RMS_norm (+ optional SiLU): eliminates full-tensor DRAM pass between conv1 & norm2!
+__global__ void bias_rms_norm_ndhwc_vec2_kernel(
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ bias,
+    const __nv_bfloat16* __restrict__ gamma, __nv_bfloat16* __restrict__ out,
+    int N_pix, int C, bool apply_silu) {
+    const int warp_in_block = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warps_per_block = blockDim.x >> 5;
+    const int p = blockIdx.x * warps_per_block + warp_in_block;
+    if (p >= N_pix) return;
+
+    const int C2 = C >> 1;
+    const __nv_bfloat162* xr2 = reinterpret_cast<const __nv_bfloat162*>(x + static_cast<int64_t>(p) * C);
+    const __nv_bfloat162* b2 = bias ? reinterpret_cast<const __nv_bfloat162*>(bias) : nullptr;
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(gamma);
+    __nv_bfloat162* or2 = reinterpret_cast<__nv_bfloat162*>(out + static_cast<int64_t>(p) * C);
+
+    float2 vals[6];
+    float sum_sq = 0.0f;
+    int idx = 0;
+    for (int c = lane; c < C2; c += 32, ++idx) {
+        float2 v = __bfloat1622float2(xr2[c]);
+        if (b2) {
+            const float2 bv = __bfloat1622float2(b2[c]);
+            // Round to BF16 matching unfused add_bias + rms_norm precision
+            const __nv_bfloat162 sb = __floats2bfloat162_rn(v.x + bv.x, v.y + bv.y);
+            v = __bfloat1622float2(sb);
+        }
+        vals[idx] = v;
+        sum_sq += v.x * v.x + v.y * v.y;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum_sq += __shfl_xor_sync(0xffffffffu, sum_sq, o);
+
+    const float inv_rms = sqrtf(static_cast<float>(C)) * rsqrtf(fmaxf(sum_sq, 1e-24f));
+    idx = 0;
+    for (int c = lane; c < C2; c += 32, ++idx) {
+        const float2 gv = __bfloat1622float2(g2[c]);
+        float vx = vals[idx].x * inv_rms * gv.x;
+        float vy = vals[idx].y * inv_rms * gv.y;
+        if (apply_silu) {
+            vx = vx / (1.0f + expf(-vx));
+            vy = vy / (1.0f + expf(-vy));
+        }
+        or2[c] = __floats2bfloat162_rn(vx, vy);
+    }
+}
+
+// Fused dst = dst + bias + res (eliminates full-tensor DRAM pass between conv2 & residual add!)
+__global__ void add_bias_and_res_ndhwc_vec8_kernel(
+    __nv_bfloat16* __restrict__ dst, const __nv_bfloat16* __restrict__ bias,
+    const __nv_bfloat16* __restrict__ res, int N_pix, int C_vec) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t total = static_cast<int64_t>(N_pix) * C_vec;
+    if (idx < total) {
+        uint4* d8 = reinterpret_cast<uint4*>(dst);
+        const uint4* r8 = reinterpret_cast<const uint4*>(res);
+        const uint4* b8 = bias ? reinterpret_cast<const uint4*>(bias) : nullptr;
+        uint4 dv = d8[idx];
+        const uint4 rv = r8[idx];
+        const uint4 bv = b8 ? b8[idx % C_vec] : make_uint4(0u, 0u, 0u, 0u);
+        __nv_bfloat162* db = reinterpret_cast<__nv_bfloat162*>(&dv);
+        const __nv_bfloat162* rb = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        const __nv_bfloat162* bb = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 a = __bfloat1622float2(db[k]);
+            if (b8) {
+                const float2 b = __bfloat1622float2(bb[k]);
+                a = __bfloat1622float2(__floats2bfloat162_rn(a.x + b.x, a.y + b.y));
+            }
+            const float2 r = __bfloat1622float2(rb[k]);
+            db[k] = __floats2bfloat162_rn(a.x + r.x, a.y + r.y);
+        }
+        d8[idx] = dv;
+    }
+}
+
 __global__ void rms_norm_ndhwc_vec2_kernel(
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ gamma,
     __nv_bfloat16* __restrict__ out, int N_pix, int C, bool apply_silu) {
@@ -434,12 +512,35 @@ void vae21_rms_norm_ndhwc(const __nv_bfloat16* x, const __nv_bfloat16* gamma, __
     }
 }
 
+void vae21_bias_rms_norm_ndhwc(const __nv_bfloat16* x, const __nv_bfloat16* bias, const __nv_bfloat16* gamma,
+                               __nv_bfloat16* out, int N_pix, int C, bool apply_silu, cudaStream_t stream) {
+    if ((C & 1) == 0 && C <= 384) {
+        const int blocks = (N_pix + 7) / 8;
+        bias_rms_norm_ndhwc_vec2_kernel<<<blocks, 256, 0, stream>>>(x, bias, gamma, out, N_pix, C, apply_silu);
+    } else {
+        if (bias) vae21_add_bias_ndhwc(const_cast<__nv_bfloat16*>(x), bias, N_pix, C, stream);
+        vae21_rms_norm_ndhwc(x, gamma, out, N_pix, C, apply_silu, stream);
+    }
+}
+
 void vae21_add_inplace_bf16(__nv_bfloat16* dst, const __nv_bfloat16* src, int64_t numel, cudaStream_t stream) {
     if ((numel & 7) == 0) {
         const int64_t vec_n = numel >> 3;
         add_inplace_bf16_vec8_kernel<<<static_cast<int>((vec_n + 255) / 256), 256, 0, stream>>>(dst, src, vec_n);
     } else {
         add_inplace_bf16_kernel<<<static_cast<int>((numel + 255) / 256), 256, 0, stream>>>(dst, src, numel);
+    }
+}
+
+void vae21_add_bias_and_res_ndhwc(__nv_bfloat16* dst, const __nv_bfloat16* bias, const __nv_bfloat16* res,
+                                  int N_pix, int C, cudaStream_t stream) {
+    if ((C & 7) == 0) {
+        const int C_vec = C >> 3;
+        const int64_t n = static_cast<int64_t>(N_pix) * C_vec;
+        add_bias_and_res_ndhwc_vec8_kernel<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(dst, bias, res, N_pix, C_vec);
+    } else {
+        if (bias) vae21_add_bias_ndhwc(dst, bias, N_pix, C, stream);
+        vae21_add_inplace_bf16(dst, res, static_cast<int64_t>(N_pix) * C, stream);
     }
 }
 

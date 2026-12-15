@@ -61,6 +61,7 @@ void LoxiDiT::free_workspace() {
         shared_v_[s].clear();
         sink_even_k_[s].clear();
         sink_even_v_[s].clear();
+        sink_odd_v_[s].clear();
     }
     buf_x_ = nullptr;
 }
@@ -276,11 +277,13 @@ void LoxiDiT::prepare(int lat_h, int lat_w, cudaStream_t stream) {
         shared_v_[s].resize(kNumLayers);
         sink_even_k_[s].resize(kNumLayers);
         sink_even_v_[s].resize(kNumLayers);
+        sink_odd_v_[s].resize(kNumLayers);
         for (int li = 0; li < kNumLayers; ++li) {
             shared_k_[s][li] = alloc_dev<__nv_bfloat16>(static_cast<size_t>(max_kv_tok) * kDim, owned_ws_ptrs_);
             shared_v_[s][li] = alloc_dev<__nv_bfloat16>(static_cast<size_t>(max_kv_tok) * kDim, owned_ws_ptrs_);
             sink_even_k_[s][li] = alloc_dev<__nv_bfloat16>(static_cast<size_t>(2 * frame_len_) * kDim, owned_ws_ptrs_);
             sink_even_v_[s][li] = alloc_dev<__nv_bfloat16>(static_cast<size_t>(2 * frame_len_) * kDim, owned_ws_ptrs_);
+            sink_odd_v_[s][li] = alloc_dev<__nv_bfloat16>(static_cast<size_t>(2 * frame_len_) * kDim, owned_ws_ptrs_);
         }
     }
 
@@ -325,6 +328,7 @@ void LoxiDiT::reset_kv_cache(cudaStream_t stream) {
             cudaMemsetAsync(shared_v_[s][li], 0, full_bytes, stream);
             cudaMemsetAsync(sink_even_k_[s][li], 0, sink_bytes, stream);
             cudaMemsetAsync(sink_even_v_[s][li], 0, sink_bytes, stream);
+            cudaMemsetAsync(sink_odd_v_[s][li], 0, sink_bytes, stream);
         }
     }
 }
@@ -383,20 +387,25 @@ void LoxiDiT::forward_step(
         __nv_bfloat16* sv = shared_v_[stage][li];
         __nv_bfloat16* ek = sink_even_k_[stage][li];
         __nv_bfloat16* ev = sink_even_v_[stage][li];
+        __nv_bfloat16* ov = sink_odd_v_[stage][li];
         const size_t sink_tok = static_cast<size_t>(2 * frame_len_);
         const size_t sink_bytes = sink_tok * kDim * sizeof(__nv_bfloat16);
         const __nv_bfloat16* v_attn = nullptr;
 
         if (start_idx == 0) {
+            launch_apply_rope_bf16(buf_k_raw_, rp.cos_k, rp.sin_k, buf_k_roped_, S_kv, kNumHeads, stream);
             if (is_even) {
-                cudaMemcpyAsync(ek, buf_k_raw_, sink_bytes, cudaMemcpyDeviceToDevice, stream);
+                // Store pre-RoPEd sink K[0..2*FL) and sink V[0..2*FL)
+                cudaMemcpyAsync(ek, buf_k_roped_, sink_bytes, cudaMemcpyDeviceToDevice, stream);
                 cudaMemcpyAsync(ev, buf_v_raw_, sink_bytes, cudaMemcpyDeviceToDevice, stream);
             } else {
-                const size_t cp_bytes = static_cast<size_t>(3 * frame_len_) * kDim * sizeof(__nv_bfloat16);
-                cudaMemcpyAsync(sk, buf_k_raw_, cp_bytes, cudaMemcpyDeviceToDevice, stream);
-                cudaMemcpyAsync(sv, buf_v_raw_, cp_bytes, cudaMemcpyDeviceToDevice, stream);
+                // Store pre-RoPEd odd sink K[0..2*FL) into sk[0..2*FL), raw un-RoPEd frame-2 K into sk[2*FL..3*FL)
+                const size_t fl_bytes = static_cast<size_t>(frame_len_) * kDim * sizeof(__nv_bfloat16);
+                cudaMemcpyAsync(sk, buf_k_roped_, sink_bytes, cudaMemcpyDeviceToDevice, stream);
+                cudaMemcpyAsync(sk + sink_tok * kDim, buf_k_raw_ + sink_tok * kDim, fl_bytes, cudaMemcpyDeviceToDevice, stream);
+                cudaMemcpyAsync(ov, buf_v_raw_, sink_bytes, cudaMemcpyDeviceToDevice, stream);
+                cudaMemcpyAsync(sv + sink_tok * kDim, buf_v_raw_ + sink_tok * kDim, fl_bytes, cudaMemcpyDeviceToDevice, stream);
             }
-            launch_apply_rope_bf16(buf_k_raw_, rp.cos_k, rp.sin_k, buf_k_roped_, S_kv, kNumHeads, stream);
             v_attn = buf_v_raw_;
         } else {
             const size_t new_bytes = static_cast<size_t>(S_q) * kDim * sizeof(__nv_bfloat16);
@@ -420,19 +429,12 @@ void LoxiDiT::forward_step(
                 cudaMemcpyAsync(sv + tail_off, buf_v_raw_, new_bytes, cudaMemcpyDeviceToDevice, stream);
             }
 
-            if (is_even) {
-                // Rope even sink [0..2*FL) + shared tail [2*FL..S_kv); temporarily swap even V sink into sv[0..2*FL)
-                // Save odd V sink into buf_kv_shift_[0..2*FL) during even attention, then restore!
-                launch_apply_rope_bf16(ek, rp.cos_k, rp.sin_k, buf_k_roped_, static_cast<int>(sink_tok), kNumHeads, stream);
-                launch_apply_rope_bf16(sk + sink_tok * kDim, rp.cos_k + sink_tok * 64, rp.sin_k + sink_tok * 64,
-                                       buf_k_roped_ + sink_tok * kDim, S_kv - static_cast<int>(sink_tok), kNumHeads, stream);
-                cudaMemcpyAsync(buf_kv_shift_, sv, sink_bytes, cudaMemcpyDeviceToDevice, stream);
-                cudaMemcpyAsync(sv, ev, sink_bytes, cudaMemcpyDeviceToDevice, stream);
-                v_attn = sv;
-            } else {
-                launch_apply_rope_bf16(sk, rp.cos_k, rp.sin_k, buf_k_roped_, S_kv, kNumHeads, stream);
-                v_attn = sv;
-            }
+            // Copy pre-RoPEd sink K[0..2*FL) and RoPE ONLY the dynamic tail [2*FL..S_kv) (-25% RoPE work!)
+            cudaMemcpyAsync(buf_k_roped_, is_even ? ek : sk, sink_bytes, cudaMemcpyDeviceToDevice, stream);
+            launch_apply_rope_bf16(sk + sink_tok * kDim, rp.cos_k + sink_tok * 64, rp.sin_k + sink_tok * 64,
+                                   buf_k_roped_ + sink_tok * kDim, S_kv - static_cast<int>(sink_tok), kNumHeads, stream);
+            cudaMemcpyAsync(sv, is_even ? ev : ov, sink_bytes, cudaMemcpyDeviceToDevice, stream);
+            v_attn = sv;
         }
 
         mark(2);
@@ -441,9 +443,6 @@ void LoxiDiT::forward_step(
             launch_sage_attn_bf16_shd(buf_q_, buf_k_roped_, v_attn, buf_attn_out_, sage_ws_, S_q, S_kv, kNumHeads, stream);
         } else {
             launch_flash_attn_bf16_shd(buf_q_, buf_k_roped_, v_attn, buf_attn_out_, buf_lse_, S_q, S_kv, kNumHeads, stream);
-        }
-        if (start_idx > 0 && is_even) {
-            cudaMemcpyAsync(sv, buf_kv_shift_, sink_bytes, cudaMemcpyDeviceToDevice, stream);
         }
 
         mark(3);
