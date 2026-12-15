@@ -116,8 +116,57 @@ void LoxiDiT::load_stage(const std::string& path, StageModel& st, const float ts
         b.ca_q = load_fp8_lin(p + "cross_attn.q");
         b.ca_o = load_fp8_lin(p + "cross_attn.o");
         b.ca_norm_q = up_bf16(p + "cross_attn.norm_q.weight");
-        b.ca_k_cache = up_bf16(p + "cross_attn.k_cache");
-        b.ca_v_cache = up_bf16(p + "cross_attn.v_cache");
+
+        // Exact lossless compression of identical trailing cross-attn text padding tokens:
+        // If rows [u..511] are bit-identical in both K & V, collapse them into 1 token with +ln(512-u) logit bias!
+        {
+            const std::string kn = p + "cross_attn.k_cache";
+            const std::string vn = p + "cross_attn.v_cache";
+            const auto& km = sf.meta(kn);
+            const auto& vm = sf.meta(vn);
+            if (km.dtype == "BF16" && vm.dtype == "BF16" && km.shape.size() == 2 &&
+                km.shape[0] == kTextLen && km.shape[1] == kDim) {
+                const uint16_t* kh = reinterpret_cast<const uint16_t*>(sf.raw_ptr(kn));
+                const uint16_t* vh = reinterpret_cast<const uint16_t*>(sf.raw_ptr(vn));
+                const uint16_t* k_last = kh + static_cast<size_t>(kTextLen - 1) * kDim;
+                const uint16_t* v_last = vh + static_cast<size_t>(kTextLen - 1) * kDim;
+                int u = kTextLen - 1;
+                while (u > 0) {
+                    const uint16_t* kp = kh + static_cast<size_t>(u - 1) * kDim;
+                    const uint16_t* vp = vh + static_cast<size_t>(u - 1) * kDim;
+                    if (std::memcmp(kp, k_last, kDim * sizeof(uint16_t)) == 0 &&
+                        std::memcmp(vp, v_last, kDim * sizeof(uint16_t)) == 0) {
+                        --u;
+                    } else {
+                        break;
+                    }
+                }
+                const int n_unique = u + 1;
+                if (n_unique <= 64) {
+                    b.ca_kv_len = n_unique;
+                    b.ca_pad_logw = std::log(static_cast<float>(kTextLen - u));
+                    // Repack [n_unique, 12, 128] -> [12, n_unique, 128] HND for coalesced warp loads
+                    std::vector<uint16_t> khnd(static_cast<size_t>(kNumHeads) * n_unique * 128);
+                    std::vector<uint16_t> vhnd(static_cast<size_t>(kNumHeads) * n_unique * 128);
+                    for (int h = 0; h < kNumHeads; ++h) {
+                        for (int j = 0; j < n_unique; ++j) {
+                            const size_t src_off = static_cast<size_t>(j) * kDim + static_cast<size_t>(h) * 128;
+                            const size_t dst_off = (static_cast<size_t>(h) * n_unique + j) * 128;
+                            std::memcpy(khnd.data() + dst_off, kh + src_off, 128 * sizeof(uint16_t));
+                            std::memcpy(vhnd.data() + dst_off, vh + src_off, 128 * sizeof(uint16_t));
+                        }
+                    }
+                    b.ca_k_compact = alloc_dev<__nv_bfloat16>(khnd.size(), owned_weight_ptrs_);
+                    b.ca_v_compact = alloc_dev<__nv_bfloat16>(vhnd.size(), owned_weight_ptrs_);
+                    cuda_check(cudaMemcpy(b.ca_k_compact, khnd.data(), khnd.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "H2D ca_k_compact");
+                    cuda_check(cudaMemcpy(b.ca_v_compact, vhnd.data(), vhnd.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "H2D ca_v_compact");
+                }
+            }
+            if (b.ca_kv_len == 0) {
+                b.ca_k_cache = up_bf16(kn);
+                b.ca_v_cache = up_bf16(vn);
+            }
+        }
 
         b.norm3_w = up_bf16(p + "norm3.weight");
         b.norm3_b = up_bf16(p + "norm3.bias");
@@ -300,7 +349,6 @@ void LoxiDiT::prepare(int lat_h, int lat_w, cudaStream_t stream) {
     buf_k_raw_ = alloc_dev<__nv_bfloat16>(static_cast<size_t>(max_q_tok) * kDim, owned_ws_ptrs_);
     buf_v_raw_ = alloc_dev<__nv_bfloat16>(static_cast<size_t>(max_q_tok) * kDim, owned_ws_ptrs_);
     buf_k_roped_ = alloc_dev<__nv_bfloat16>(static_cast<size_t>(max_kv_tok) * kDim, owned_ws_ptrs_);
-    buf_kv_shift_ = alloc_dev<__nv_bfloat16>(static_cast<size_t>(4 * frame_len_) * kDim, owned_ws_ptrs_);
     buf_attn_out_ = alloc_dev<__nv_bfloat16>(static_cast<size_t>(max_q_tok) * kDim, owned_ws_ptrs_);
     buf_proj_out_ = alloc_dev<__nv_bfloat16>(static_cast<size_t>(max_q_pad) * kDim, owned_ws_ptrs_);
     buf_ffn_ = alloc_dev<__nv_bfloat16>(static_cast<size_t>(max_q_pad) * kFfnDim, owned_ws_ptrs_);
@@ -407,27 +455,18 @@ void LoxiDiT::forward_step(
                 cudaMemcpyAsync(sv + sink_tok * kDim, buf_v_raw_ + sink_tok * kDim, fl_bytes, cudaMemcpyDeviceToDevice, stream);
             }
             v_attn = buf_v_raw_;
+        } else if (start_idx >= 6) {
+            // Steady state (S_kv = 8*FL): single fused coalesced uint4 kernel does in-place shift + sink + append + RoPE!
+            launch_fused_kv_update_rope_steady_c1536(
+                sk, sv, is_even ? ek : sk, is_even ? ev : ov,
+                buf_k_raw_, buf_v_raw_, rp.cos_k, rp.sin_k,
+                buf_k_roped_, frame_len_, is_even, stream);
+            v_attn = sv;
         } else {
             const size_t new_bytes = static_cast<size_t>(S_q) * kDim * sizeof(__nv_bfloat16);
-            if (start_idx <= 5) {
-                const size_t off = static_cast<size_t>((1 + start_idx) * frame_len_) * kDim;
-                cudaMemcpyAsync(sk + off, buf_k_raw_, new_bytes, cudaMemcpyDeviceToDevice, stream);
-                cudaMemcpyAsync(sv + off, buf_v_raw_, new_bytes, cudaMemcpyDeviceToDevice, stream);
-            } else {
-                // Shift ONLY on even step (0 or 2); odd step (1 or 3) reuses the shifted [2..6) and overwrites [6..8)!
-                if (is_even) {
-                    const size_t shift_bytes = static_cast<size_t>(4 * frame_len_) * kDim * sizeof(__nv_bfloat16);
-                    const size_t dst_off = sink_tok * kDim;
-                    const size_t src_off = static_cast<size_t>(3 * frame_len_) * kDim;
-                    cudaMemcpyAsync(buf_kv_shift_, sk + src_off, shift_bytes, cudaMemcpyDeviceToDevice, stream);
-                    cudaMemcpyAsync(sk + dst_off, buf_kv_shift_, shift_bytes, cudaMemcpyDeviceToDevice, stream);
-                    cudaMemcpyAsync(buf_kv_shift_, sv + src_off, shift_bytes, cudaMemcpyDeviceToDevice, stream);
-                    cudaMemcpyAsync(sv + dst_off, buf_kv_shift_, shift_bytes, cudaMemcpyDeviceToDevice, stream);
-                }
-                const size_t tail_off = static_cast<size_t>(6 * frame_len_) * kDim;
-                cudaMemcpyAsync(sk + tail_off, buf_k_raw_, new_bytes, cudaMemcpyDeviceToDevice, stream);
-                cudaMemcpyAsync(sv + tail_off, buf_v_raw_, new_bytes, cudaMemcpyDeviceToDevice, stream);
-            }
+            const size_t off = static_cast<size_t>((1 + start_idx) * frame_len_) * kDim;
+            cudaMemcpyAsync(sk + off, buf_k_raw_, new_bytes, cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(sv + off, buf_v_raw_, new_bytes, cudaMemcpyDeviceToDevice, stream);
 
             // Copy pre-RoPEd sink K[0..2*FL) and RoPE ONLY the dynamic tail [2*FL..S_kv) (-25% RoPE work!)
             cudaMemcpyAsync(buf_k_roped_, is_even ? ek : sk, sink_bytes, cudaMemcpyDeviceToDevice, stream);
@@ -456,9 +495,16 @@ void LoxiDiT::forward_step(
             buf_x_, buf_proj_out_, e6, b.modulation, b.norm3_w, b.norm3_b,
             buf_tmp_, buf_fp8_, buf_amax_, buf_scale_, S_q, S_pad, kDim, 2, stream);
         blas_.fp8_gemm(buf_fp8_, buf_scale_, b.ca_q.weight, b.ca_q.scale, b.ca_q.bias, buf_proj_out_, S_pad, kDim, kDim, stream);
-        launch_rmsnorm_bf16(buf_proj_out_, b.ca_norm_q, buf_q_, S_q, kDim, stream);
-        launch_flash_attn_bf16_shd(buf_q_, b.ca_k_cache, b.ca_v_cache, buf_attn_out_, buf_lse_, S_q, kTextLen, kNumHeads, stream);
-        launch_quant_bf16_to_fp8_pad(buf_attn_out_, buf_fp8_, buf_amax_, buf_scale_, S_q, S_pad, kDim, stream);
+        if (b.ca_kv_len > 0) {
+            launch_fused_rmsnorm_compact_ca_to_fp8(
+                buf_proj_out_, b.ca_norm_q, b.ca_k_compact, b.ca_v_compact,
+                buf_attn_out_, buf_fp8_, buf_amax_, buf_scale_,
+                S_q, S_pad, b.ca_kv_len, b.ca_pad_logw, stream);
+        } else {
+            launch_rmsnorm_bf16(buf_proj_out_, b.ca_norm_q, buf_q_, S_q, kDim, stream);
+            launch_flash_attn_bf16_shd(buf_q_, b.ca_k_cache, b.ca_v_cache, buf_attn_out_, buf_lse_, S_q, kTextLen, kNumHeads, stream);
+            launch_quant_bf16_to_fp8_pad(buf_attn_out_, buf_fp8_, buf_amax_, buf_scale_, S_q, S_pad, kDim, stream);
+        }
         blas_.fp8_gemm(buf_fp8_, buf_scale_, b.ca_o.weight, b.ca_o.scale, b.ca_o.bias, buf_proj_out_, S_pad, kDim, kDim, stream);
 
         mark(5);

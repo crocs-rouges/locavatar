@@ -63,6 +63,7 @@ struct SageWorkspace {
     float* q_scale = nullptr;
     float* k_scale = nullptr;
     float* v_scale = nullptr;
+    uint32_t* v_amax_u32 = nullptr;
     int* anchors = nullptr;
     int cap_sq = 0;
     int cap_skv = 0;
@@ -213,6 +214,35 @@ void launch_head_ln_mod_bf16(
     const __nv_bfloat16* head_mod, // [2, C]
     __nv_bfloat16* out,
     int M, int C,
+    cudaStream_t stream);
+
+// Exact lossless compressed Cross-Attention (K_len <= 64, last token carries pad_logw = ln(pad_count))
+// Fuses RMSNorm(ca_q) + Exact CrossAttn + FP8 Absmax+Quant into a single L1-resident pass!
+void launch_fused_rmsnorm_compact_ca_to_fp8(
+    const __nv_bfloat16* q_raw,       // [S_q, 1536]
+    const __nv_bfloat16* norm_q_w,    // [1536]
+    const __nv_bfloat16* k_hnd,       // [12, K_len, 128]
+    const __nv_bfloat16* v_hnd,       // [12, K_len, 128]
+    __nv_bfloat16* attn_out_bf16,     // [S_q, 1536]
+    __nv_fp8_e4m3* q_out_fp8,         // [S_pad, 1536]
+    uint32_t* amax_u32_buf,
+    float* scale_out,
+    int S_q, int S_pad, int K_len, float pad_logw,
+    cudaStream_t stream);
+
+// Fused steady-state (start_idx == 6, S_kv = 8*FL) zero-double-copy KV shift + sink select + RoPE!
+void launch_fused_kv_update_rope_steady_c1536(
+    __nv_bfloat16* sk,                // [8*FL, 1536]
+    __nv_bfloat16* sv,                // [8*FL, 1536]
+    const __nv_bfloat16* sink_k,      // [2*FL, 1536] (pre-RoPEd)
+    const __nv_bfloat16* sink_v,      // [2*FL, 1536]
+    const __nv_bfloat16* k_raw,       // [2*FL, 1536]
+    const __nv_bfloat16* v_raw,       // [2*FL, 1536]
+    const float* cos_k,               // [8*FL, 64]
+    const float* sin_k,               // [8*FL, 64]
+    __nv_bfloat16* k_roped_out,       // [8*FL, 1536]
+    int frame_len,
+    bool is_even,
     cudaStream_t stream);
 
 }  // namespace loxi

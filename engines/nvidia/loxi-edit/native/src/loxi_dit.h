@@ -29,8 +29,12 @@ struct BlockWeights {
     Fp8LinearWeights ca_q;
     Fp8LinearWeights ca_o;
     __nv_bfloat16* ca_norm_q = nullptr;
-    __nv_bfloat16* ca_k_cache = nullptr;  // [512, 1536] precomputed!
-    __nv_bfloat16* ca_v_cache = nullptr;  // [512, 1536] precomputed!
+    __nv_bfloat16* ca_k_cache = nullptr;    // [512, 1536] full fallback
+    __nv_bfloat16* ca_v_cache = nullptr;    // [512, 1536] full fallback
+    __nv_bfloat16* ca_k_compact = nullptr;  // [12, ca_kv_len, 128] HND exact compressed cache
+    __nv_bfloat16* ca_v_compact = nullptr;  // [12, ca_kv_len, 128] HND exact compressed cache
+    int ca_kv_len = 0;                      // >0 enables exact compressed CA (last token has +ca_pad_logw)
+    float ca_pad_logw = 0.0f;
 
     __nv_bfloat16* norm3_w = nullptr;
     __nv_bfloat16* norm3_b = nullptr;
@@ -145,7 +149,6 @@ private:
     __nv_bfloat16* buf_k_raw_ = nullptr;      // [5*FL, 1536]
     __nv_bfloat16* buf_v_raw_ = nullptr;      // [5*FL, 1536]
     __nv_bfloat16* buf_k_roped_ = nullptr;    // [8*FL, 1536]
-    __nv_bfloat16* buf_kv_shift_ = nullptr;   // [4*FL, 1536]
     __nv_bfloat16* buf_attn_out_ = nullptr;   // [5*FL, 1536]
     __nv_bfloat16* buf_proj_out_ = nullptr;   // [pad(5*FL), 1536]
     __nv_bfloat16* buf_ffn_ = nullptr;        // [pad(5*FL), 8960]
