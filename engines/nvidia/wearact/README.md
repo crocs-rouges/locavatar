@@ -2,7 +2,9 @@
 
 Single-GPU real-time streaming engines for [**TaobaoTmall-AlgorithmProducts/WearAct-480p**](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p) (causal streaming 480p video virtual try-on based on `Wan2.2-TI2V-5B`):
 
-1. **Pure C++20 / CUDA 12.8 Native Engine (`native/`)** — **ZERO Python, ZERO LibTorch** at inference time (`cuBLASLt FP8 E4M3 + FlashAttention-2 hdim=128 + cuDNN 9 NDHWC Causal 3D VAE + Async 2-Stream Overlap`): **`35.51 fps` steady / `33.76 fps` end-to-end** on a single RTX 5090 (`10.69 GiB` VRAM, `2.16 s` warmup), with native Ada Lovelace **`sm_89` (RTX 4090) FP8** support.
+1. **Pure C++20 / CUDA 12.x Native Engine (`native/`)** — **ZERO Python, ZERO LibTorch** at inference time (`cuBLASLt FP8 E4M3 + FlashAttention-2 hdim=128 + cuDNN 9 NDHWC Causal 3D VAE + Async 2-Stream Overlap`):
+   - **RTX 5090 (`sm_120`)**: **`35.51 fps` steady / `33.76 fps` e2e** at `480×832` (`10.69 GiB` VRAM, `2.16 s` warmup); **`55.08 fps` steady / `51.90 fps` e2e** at `384×672` (`9.42 GiB` VRAM).
+   - **RTX 4090 (`sm_89`)**: **`24.53 fps` steady / `23.26 fps` e2e** at `480×832` (`10.57 GiB` VRAM); **`40.25 fps` steady / `37.90 fps` e2e** at `384×672` (`9.30 GiB` VRAM).
 2. **PyTorch + Custom Triton Runtime (`wearact_fast.py`)** — **`31.16 fps` steady / `28.53 fps` end-to-end** (`10.20 GiB` VRAM, `36.93–37.17 dB PSNR` vs official BF16).
 
 ## Single-GPU Benchmark (RTX 5090 32 GB, 480×832, 125 frames / 16 chunks)
@@ -14,7 +16,14 @@ Single-GPU real-time streaming engines for [**TaobaoTmall-AlgorithmProducts/Wear
 | PyTorch/Triton FP8 + LightVAE + CG + Async | 31.16 fps | 28.53 fps | `256.7 ms` (`36.93–37.17 dB` PSNR) | 33.9 s | 10.20 GiB |
 | **Pure C++/CUDA Native FP8 + cuDNN 9 (Serial)** | **31.97 fps** | **31.02 fps** | **`250.2 ms` (Enc 84.5 + DiT 132.3 + Dec 32.5)** | **2.26 s** | **10.69 GiB** |
 | **Pure C++/CUDA Native FP8 + cuDNN 9 (Async 2-Stream, `480×832`)** | **35.51 fps** | **33.76 fps** | **`225.3 ms` (4.23× faster than official)** | **2.16 s** | **10.69 GiB** |
-| **Pure C++/CUDA Native FP8 + cuDNN 9 (Async 2-Stream, `384×672`)** | **55.08 fps** | **51.90 fps** | **`145.2 ms` (recommended 24+ FPS real-time bucket for RTX 4090 / 12–16 GB GPUs)** | **1.60 s** | **9.42 GiB** |
+| **Pure C++/CUDA Native FP8 + cuDNN 9 (Async 2-Stream, `384×672`)** | **55.08 fps** | **51.90 fps** | **`145.2 ms` (`2.41 s` total)** | **1.60 s** | **9.42 GiB** |
+
+## Single-GPU Benchmark (RTX 4090 `sm_89` 24 GB, 125 frames / 16 chunks)
+
+| Engine / Resolution | Steady FPS | E2E FPS | 125-Frame Total | Mean 8-Frame Chunk | Warmup | VRAM |
+|---|---:|---:|---:|---:|---:|---:|
+| **Pure C++/CUDA Native FP8 + cuDNN 9 (Async 2-Stream, `480×832`)** | **24.53 fps** | **23.26 fps** | **5.375 s** | **326.1 ms** | 7.66 s | **10.57 GiB** |
+| **Pure C++/CUDA Native FP8 + cuDNN 9 (Async 2-Stream, `384×672`)** | **40.25 fps** | **37.90 fps** | **3.298 s** | **198.7 ms** | 4.57 s | **9.30 GiB** |
 
 ## Pre-Quantized HuggingFace Pack
 Download the ready-to-run safetensors pack from [**`locraftapp/wearact-480p-fp8`**](https://huggingface.co/locraftapp/wearact-480p-fp8):
@@ -37,7 +46,7 @@ cmake --build build-wearact --target wearact_native -j "$(nproc)"
 ```
 
 ### RTX 4090 (`sm_89` FP8) One-Command Build & Benchmark
-`wearact_native` uses Ada Lovelace `sm_89` FP8 E4M3 Tensor Cores with automatic cuBLASLt fused-bias epilogue fallback (`CUBLASLT_EPILOGUE_BIAS` → `DEFAULT` + BF16 bias kernel) and fits in **~10.7 GiB VRAM** (leaving >12 GiB headroom on 24 GB RTX 4090). Test both `480×832` (full 480p) and `384×672` (high-FPS real-time bucket) in one command:
+`wearact_native` uses Ada Lovelace `sm_89` FP8 E4M3 Tensor Cores with automatic cuBLASLt fused-bias epilogue fallback (`CUBLASLT_EPILOGUE_BIAS` → `DEFAULT` + BF16 bias kernel) and cuDNN 9 per-shape `mathType` autotuning (`wan22_vae.cpp`). Verified on RTX 4090 (`24 GB`) at **24.53 fps steady (`480×832`, 10.57 GiB)** and **40.25 fps steady (`384×672`, 9.30 GiB)**, leaving >12 GiB VRAM headroom. Reproduce both resolutions in one command:
 
 ```bash
 WEARACT_FP8_DIR="$PWD/models/wearact-480p-fp8" \

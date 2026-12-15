@@ -416,38 +416,56 @@ struct Wan22Vae::Impl {
             cudnn_check(cudnnSetTensor4dDescriptor(p->y_desc, CUDNN_TENSOR_NHWC, CUDNN_DATA_BFLOAT16, key.N, key.Cout, Ho, Wo), "set y4");
         }
 
-        // Autotune fastest cuDNN Tensor Core algo once per shape!
+        // Autotune fastest cuDNN Tensor Core algo once per shape, verifying actual execution
+        // (on Ada sm_89 / cuDNN 9, some 5D NDHWC BF16 shapes like Cin=12 require perf[i].mathType
+        //  or a fallback candidate rather than forcing CUDNN_TENSOR_OP_MATH on the first heuristic).
         cudnn_check(cudnnSetStream(cudnn, stream), "cudnnSetStream tune");
         constexpr int kMaxAlgos = 8;
         cudnnConvolutionFwdAlgoPerf_t perf[kMaxAlgos];
         int returned = 0;
-        cudnnStatus_t fst = cudnnFindConvolutionForwardAlgorithmEx(
-            cudnn, p->x_desc, x_sample, p->w_desc, w_sample, p->c_desc, p->y_desc, y_sample,
-            kMaxAlgos, &returned, perf, cudnn_ws, cudnn_ws_bytes);
         bool found = false;
-        if (fst == CUDNN_STATUS_SUCCESS) {
-            for (int i = 0; i < returned; ++i) {
-                if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].memory <= cudnn_ws_bytes) {
+        const float alpha_chk = 1.0f, beta_chk = 0.0f;
+
+        auto try_candidates = [&](int count) -> bool {
+            for (int i = 0; i < count; ++i) {
+                if (perf[i].status != CUDNN_STATUS_SUCCESS || perf[i].memory > cudnn_ws_bytes) continue;
+                cudnnSetConvolutionMathType(p->c_desc, perf[i].mathType);
+                cudnnStatus_t st = cudnnConvolutionForward(
+                    cudnn, &alpha_chk, p->x_desc, x_sample, p->w_desc, w_sample, p->c_desc, perf[i].algo,
+                    cudnn_ws, cudnn_ws_bytes, &beta_chk, p->y_desc, y_sample);
+                if (st == CUDNN_STATUS_SUCCESS) {
                     p->algo = perf[i].algo;
                     p->ws_bytes = perf[i].memory;
-                    found = true;
-                    break;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        for (cudnnMathType_t mtype : {CUDNN_TENSOR_OP_MATH, CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION, CUDNN_DEFAULT_MATH}) {
+            if (found) break;
+            cudnnSetConvolutionMathType(p->c_desc, mtype);
+            returned = 0;
+            if (cudnnFindConvolutionForwardAlgorithmEx(
+                    cudnn, p->x_desc, x_sample, p->w_desc, w_sample, p->c_desc, p->y_desc, y_sample,
+                    kMaxAlgos, &returned, perf, cudnn_ws, cudnn_ws_bytes) == CUDNN_STATUS_SUCCESS) {
+                found = try_candidates(returned);
+            }
+            if (!found) {
+                returned = 0;
+                if (cudnnGetConvolutionForwardAlgorithm_v7(
+                        cudnn, p->x_desc, p->w_desc, p->c_desc, p->y_desc, kMaxAlgos, &returned, perf) == CUDNN_STATUS_SUCCESS) {
+                    found = try_candidates(returned);
                 }
             }
         }
         if (!found) {
-            cudnn_check(cudnnGetConvolutionForwardAlgorithm_v7(
-                cudnn, p->x_desc, p->w_desc, p->c_desc, p->y_desc, kMaxAlgos, &returned, perf), "getAlgo_v7");
-            for (int i = 0; i < returned; ++i) {
-                if (perf[i].status == CUDNN_STATUS_SUCCESS && perf[i].memory <= cudnn_ws_bytes) {
-                    p->algo = perf[i].algo;
-                    p->ws_bytes = perf[i].memory;
-                    found = true;
-                    break;
-                }
-            }
+            throw std::runtime_error(
+                "No valid cuDNN forward convolution algorithm found for ndim=" + std::to_string(key.ndim) +
+                " N=" + std::to_string(key.N) + " Cin=" + std::to_string(key.Cin) + " Cout=" + std::to_string(key.Cout) +
+                " T=" + std::to_string(key.T) + " H=" + std::to_string(key.H) + " W=" + std::to_string(key.W) +
+                " k=" + std::to_string(key.kT) + "x" + std::to_string(key.kH) + "x" + std::to_string(key.kW));
         }
-        if (!found) throw std::runtime_error("No valid cuDNN forward convolution algorithm found");
 
         plans.emplace(key, p);
         return p;

@@ -38,7 +38,7 @@
 - **Above Real-Time Generation**: Up to **40.66 fps** (`384×2 → 768×1280`) and **29.7 fps** (`480×2 → 960×1280` streaming) with Vidu S3, and **29.0 fps** (`480×640` 1×) / **27.6 fps** (`384` Sol-24L VAE) with SenseNova-Realita H3 on a single RTX 5090; **24.57–26.68 fps** (`288×2` / `288` Vidu S3) and **21.5 fps** (`288` Sol-24L Realita H3) on a single RTX 4090.
 - **Dual-Engine Flexibility**: Switch live between **Vidu S3** (ultra-sharp 2-stage Backbone+Refiner) and **SenseNova-Realita H3** (17-frame causal KV-cache streaming, RefA2V & RefA2VA, FAST8 / 24L Sol-H3 / Full 36L Video VAEs).
 - **Custom Portraits & OpenAI-Compatible LLMs**: Upload any portrait ratio (`288×2` up to `768`), chat out of the box or connect any local/cloud OpenAI-compatible LLM.
-- **Real-Time Virtual Try-On (`WearAct-480p`)**: Pure C++20/CUDA 12.8 native engine (zero Python, zero LibTorch) running **35.4–36.5 fps** steady (`33.76 fps` e2e) at `480×832` in **10.69 GiB VRAM** on a single RTX 5090 — built directly into the LocAvatar Web Demo (`Live Try-On · WearAct`).
+- **Real-Time Virtual Try-On (`WearAct-480p`)**: Pure C++20/CUDA native engine (zero Python, zero LibTorch) running **35.4–36.5 fps** steady (`33.76 fps` e2e) at `480×832` in **10.69 GiB VRAM** on RTX 5090, and **24.53 fps** steady (`480×832`, **10.57 GiB**) / **40.25 fps** steady (`384×672`, **9.30 GiB**) on a single **RTX 4090 (`sm_89`)** — built directly into the LocAvatar Web Demo (`Live Try-On · WearAct`).
 
 ---
 
@@ -104,7 +104,18 @@ All 6 official WearAct cases (bundled `dance_01`/`dance_02` + `WearAct-Bench` di
 | `interaction_expected_000001` (Striped Tee) | WearAct-Bench · Interaction | 57 | 7.87 / 7.11 fps (`8.02 s`) | **36.50 / 30.42 fps** (`1.87 s`) | **4.64×** | `28.4 GiB` → **`10.69 GiB`** |
 | `long_video_000015` (Sequin Mini Dress) | WearAct-Bench · Full Outfit | 125 | 8.59 / 7.96 fps (`15.70 s`) | **35.41 / 33.66 fps** (`3.71 s`) | **4.12×** | `28.4 GiB` → **`10.69 GiB`** |
 
-- **Engine Stack**: Fused QKV FP8 E4M3 cuBLASLt GEMM + FlashAttention-2 (`hdim=128`) + cuDNN 9 64-ch LightVAE (`31.6 ms / 8f`, **15.3×** faster decode) + 2-Stream Async Overlap (`2.16 s` warmup, `0` Python / LibTorch runtime overhead).
+### WearAct-480p RTX 4090 (`sm_89`) & RTX 5090 (`sm_120`) Resolution Scaling (`125 frames / 16 chunks`)
+
+Verified on local single-GPU hardware with `wearact_native` (pure C++20/CUDA FP8 E4M3 + cuDNN 9 + 2-Stream Async Overlap, zero artifacts):
+
+| GPU (Arch) | Resolution | Steady FPS | E2E FPS | 125-Frame Wall Time | Mean 8f Chunk | Peak VRAM |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **RTX 5090** (`sm_120`, 32 GB) | `480×832` | **35.51 fps** | **33.76 fps** | `3.70 s` | `225.3 ms` | `10.69 GiB` |
+| **RTX 5090** (`sm_120`, 32 GB) | `384×672` | **55.08 fps** | **51.90 fps** | `2.41 s` | `145.2 ms` | `9.42 GiB` |
+| **RTX 4090** (`sm_89`, 24 GB) | `480×832` | **24.53 fps** | **23.26 fps** | `5.38 s` | `326.1 ms` | `10.57 GiB` |
+| **RTX 4090** (`sm_89`, 24 GB) | `384×672` | **40.25 fps** | **37.90 fps** | `3.30 s` | `198.7 ms` | `9.30 GiB` |
+
+- **Engine Stack**: Fused QKV FP8 E4M3 cuBLASLt GEMM (with automatic `sm_89` epilogue fallback) + FlashAttention-2 (`hdim=128`) + cuDNN 9 64-ch LightVAE (`31.6 ms / 8f`, **15.3×** faster decode, per-shape math-type autotuning) + 2-Stream Async Overlap (`0` Python / LibTorch runtime overhead).
 
 ---
 
