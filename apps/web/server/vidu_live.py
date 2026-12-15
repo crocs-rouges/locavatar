@@ -32,6 +32,7 @@ from yarl import URL
 import vidu_live_asr as asr_engine
 import vidu_live_portrait as portraits
 import vidu_live_tts as tts
+import wearact_live
 from vidu_live_llm import DialogueConfig, DialogueError
 
 FPS = 24
@@ -1625,9 +1626,8 @@ def main():
         config.size,
     )
     service = Service(config)
-    # 96 KiB covers an SDP offer and the LLM form; a portrait upload is the only large body,
-    # and 24 MiB is well past any camera JPEG while still refusing a file meant to exhaust memory.
-    app = web.Application(client_max_size=24 * 1024 * 1024)
+    # 64 MiB covers portrait/audio uploads and short try-on video uploads.
+    app = web.Application(client_max_size=64 * 1024 * 1024)
 
     async def lifetime(_app):
         service.warmup_task = asyncio.create_task(service.warmup())
@@ -1666,6 +1666,8 @@ def main():
     app.router.add_post("/api/avatar-live/voice/save", service.save_clone_voice)
     app.router.add_post("/api/avatar-live/offer", service.offer)
     app.router.add_get("/api/avatar-live/stream", service.stream)
+    tryon_service = wearact_live.WearActTryOnService()
+    tryon_service.register_routes(app)
     app.router.add_get("/", index)
     app.router.add_get("/avatar-live.html", index)
     app.router.add_static("/assets", config.dist / "assets")

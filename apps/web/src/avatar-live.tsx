@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { ChevronRight, Gauge, Mic, MicOff, MessageSquare, Plus, Square, Trash2, Upload, UserRound, X } from 'lucide-react';
 import { LogoMark } from './design/LogoMark';
 import { openProxyStream, type DialogueConfig } from './avatar-live-proxy';
+import { TryOnPanel } from './tryon-panel';
 import './styles/avatar-live.css';
 
 const endpoint = '/api/avatar-live';
@@ -327,6 +328,11 @@ function AvatarLive() {
   const adopted = useRef(false);
 
   const [uiLang, setUiLang] = useState<Language>(loadUiLang);
+  const [appMode, setAppMode] = useState<'avatar' | 'tryon'>(() => {
+    try {
+      return new URLSearchParams(window.location.search).get('mode') === 'tryon' ? 'tryon' : 'avatar';
+    } catch { return 'avatar'; }
+  });
   const t = copy[uiLang];
 
   const [status, setStatus] = useState<Status | null>(null);
@@ -931,16 +937,30 @@ function AvatarLive() {
     <header className="live-bar">
       <span className="brand"><LogoMark size={22} /><b>LocAvatar</b></span>
       <span className="divider" />
-      <span className="page">{t.appTitle}</span>
+      <div className="segmented mode-switch" role="group" aria-label="Workspace mode">
+        <button type="button" aria-pressed={appMode === 'avatar'} onClick={() => setAppMode('avatar')}>
+          {uiLang === 'zh' ? '实时语音数字人' : 'Voice Avatar'}
+        </button>
+        <button type="button" aria-pressed={appMode === 'tryon'} onClick={() => setAppMode('tryon')}>
+          {uiLang === 'zh' ? '实时换衣 · WearAct' : 'Live Try-On · WearAct'}
+        </button>
+      </div>
       <span className="spacer" />
+      <a className="repo-pill" href="https://github.com/locraftapp/locavatar" target="_blank" rel="noreferrer">
+        github.com/locraftapp/locavatar
+      </a>
       <div className="segmented lang-switch" role="group" aria-label="UI language">
         <button type="button" aria-pressed={uiLang === 'zh'} onClick={() => changeUiLang('zh')}>中文</button>
         <button type="button" aria-pressed={uiLang === 'en'} onClick={() => changeUiLang('en')}>EN</button>
       </div>
-      <span className="chip" data-state={chipState}>{label}</span>
+      {appMode === 'avatar' ? (
+        <span className="chip" data-state={chipState}>{label}</span>
+      ) : (
+        <span className="chip" data-state="live">{uiLang === 'zh' ? 'WearAct C++/CUDA' : 'WearAct C++/CUDA'}</span>
+      )}
     </header>
 
-    <div className="live-layout">
+    {appMode === 'tryon' ? <TryOnPanel uiLang={uiLang} /> : <div className="live-layout">
       <div className="live-column">
         <section className="card">
           <h2><UserRound size={15} />{t.portraitTitle}<span className="hint">{status?.avatar_width ? `${status.avatar_width} × ${status.avatar_height}` : ''}</span></h2>
@@ -1100,7 +1120,7 @@ function AvatarLive() {
           </dl>
         </details>
       </div>
-    </div>
+    </div>}
 
     {cloneOpen && <div className="sheet-backdrop" role="dialog" aria-modal="true" aria-label={t.cloneModalTitle}
       onClick={event => { if (event.target === event.currentTarget && !cloning && !savingClone) { stopCloneRecording(); setCloneOpen(false); } }}>
