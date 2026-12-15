@@ -236,7 +236,11 @@ int main(int argc, char** argv) {
     int width = 480, height = 832, max_frames = 125, seed = 42, warmup_runs = 1;
     double fps = 22.0;
     bool async_overlap = true;
-    bool use_cuda_graph = true;
+    // In pure C++20, DiT kernel launch overhead is already ~1.2 ms/chunk (0.5%), whereas
+    // concurrent cudaGraphLaunch on dit_stream + cuDNN 9 on vae_stream can corrupt chunk 3
+    // (the first full-window graph replay). Keep eager C++ launches as the safe default
+    // (35.4 FPS steady / 33.74 FPS e2e, 10.69 GiB VRAM) and allow opt-in --cuda-graph in serial mode.
+    bool use_cuda_graph = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -260,10 +264,15 @@ int main(int argc, char** argv) {
         else if (a == "--warmup") warmup_runs = std::stoi(need("--warmup"));
         else if (a == "--no-overlap") async_overlap = false;
         else if (a == "--no-cuda-graph") use_cuda_graph = false;
+        else if (a == "--cuda-graph") use_cuda_graph = true;
         else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
             return 2;
         }
+    }
+    if (async_overlap && use_cuda_graph) {
+        std::fprintf(stderr, "[WARN] Disabling --cuda-graph under 2-stream async overlap to prevent concurrent stream artifacts.\n");
+        use_cuda_graph = false;
     }
 
     if (!parity_dump.empty()) {
