@@ -85,12 +85,32 @@ def export_fp8(src_path: Path, dst_path: Path) -> None:
     )
 
 
+def export_vae_encoder(vae_pth: Path, dst_path: Path) -> None:
+    st = torch.load(str(vae_pth), map_location="cpu", weights_only=True)
+    out = {
+        k: v.to(torch.bfloat16).contiguous()
+        for k, v in st.items()
+        if k.startswith("encoder.") or k.startswith("conv1.")
+    }
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(out, str(dst_path), metadata={"base_model": "Wan-AI/Wan2.2-TI2V-5B", "component": "vae_encoder", "dtype": "bfloat16"})
+    dst_mb = dst_path.stat().st_size / (1024**2)
+    print(f"[export_fp8] Exported {len(out)} VAE encoder tensors ({dst_mb:.1f} MiB) -> {dst_path}", flush=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--src", type=Path, required=True, help="Official BF16 WearAct-480p model.safetensors")
-    parser.add_argument("--dst", type=Path, required=True, help="Output FP8 E4M3 safetensors path")
+    parser.add_argument("--src", type=Path, default=None, help="Official BF16 WearAct-480p model.safetensors")
+    parser.add_argument("--dst", type=Path, default=None, help="Output FP8 E4M3 safetensors path")
+    parser.add_argument("--vae-src", type=Path, default=None, help="Optional Wan2.2_VAE.pth to extract pure BF16 encoder safetensors")
+    parser.add_argument("--vae-dst", type=Path, default=None, help="Output wan22_vae_encoder_bf16.safetensors path")
     args = parser.parse_args()
-    export_fp8(args.src, args.dst)
+    if args.src and args.dst:
+        export_fp8(args.src, args.dst)
+    if args.vae_src and args.vae_dst:
+        export_vae_encoder(args.vae_src, args.vae_dst)
+    if not ((args.src and args.dst) or (args.vae_src and args.vae_dst)):
+        parser.error("Provide (--src and --dst) and/or (--vae-src and --vae-dst)")
     return 0
 
 

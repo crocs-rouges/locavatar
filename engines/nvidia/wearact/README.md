@@ -1,51 +1,66 @@
-# WearAct-480p Fast Single-GPU Engine (PyTorch + Custom Triton + FP8 + CUDA Graphs)
+# WearAct-480p Single-GPU Real-Time Engine (Pure C++/CUDA + PyTorch/Triton)
 
-Lean single-GPU real-time streaming engine for [**TaobaoTmall-AlgorithmProducts/WearAct-480p**](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p) (causal streaming 480p video virtual try-on based on `Wan2.2-TI2V-5B`).
+Single-GPU real-time streaming engines for [**TaobaoTmall-AlgorithmProducts/WearAct-480p**](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p) (causal streaming 480p video virtual try-on based on `Wan2.2-TI2V-5B`):
 
-> **Architecture note**: This engine is implemented in **PyTorch + custom Triton kernels + Blackwell `torch._scaled_mm` FP8 E4M3 + CUDA Graphs + LightVAE 64-ch Decoder** (same lean Python/Triton architecture as `engines/nvidia/flashhead/`), rather than a standalone C++/CUDA binary.
+1. **Pure C++20 / CUDA 12.8 Native Engine (`native/`)** — **ZERO Python, ZERO LibTorch** at inference time (`cuBLASLt FP8 E4M3 + FlashAttention-2 hdim=128 + cuDNN 9 NDHWC Causal 3D VAE + CUDA Graphs + Async 2-Stream Overlap`): **`35.86 fps` steady / `33.72 fps` end-to-end** on a single RTX 5090 (`10.72 GiB` VRAM, `2.24 s` warmup).
+2. **PyTorch + Custom Triton Runtime (`wearact_fast.py`)** — **`31.16 fps` steady / `28.53 fps` end-to-end** (`10.20 GiB` VRAM, `36.93–37.17 dB PSNR` vs official BF16).
 
 ## Single-GPU Benchmark (RTX 5090 32 GB, 480×832, 125 frames / 16 chunks)
 
-| Configuration | Steady FPS | E2E FPS | 8-Frame Chunk | Peak VRAM (Alloc / Resv) | PSNR vs Official BF16 |
-|---|---:|---:|---:|---:|---:|
-| Official BF16 Eager Baseline | 7.63 fps | 6.46 fps | 1,049.1 ms | 28.40 / 30.68 GiB | ref |
-| Fast BF16 (no DiT quant) + LightVAE + CUDA Graph + Async | 23.81 fps | 21.69 fps | 336.0 ms | 14.21 / 16.20 GiB | **39.02 dB** |
-| **Fast FP8 E4M3 + Triton + LightVAE + CUDA Graph (Serial)** | **27.31 fps** | **26.37 fps** | 292.9 ms | **10.17 / 11.92 GiB** | **37.17 dB** |
-| **Fast FP8 E4M3 + Triton + LightVAE + CUDA Graph + Async** | **31.03–31.13 fps** | **28.44–28.52 fps** | **257.0 ms** | **10.17 / 12.34 GiB** | **37.17 dB** |
+| Engine / Mode | Steady FPS | E2E FPS | 8-Frame Chunk Breakdown | Warmup | VRAM |
+|---|---:|---:|---|---:|---:|
+| Official PyTorch BF16 Eager Baseline | 7.63 fps | 6.46 fps | `1,049 ms` (Enc 180 + DiT 308 + Dec 485) | — | 28.40 GiB |
+| PyTorch/Triton BF16 (no DiT quant) + LightVAE + CG + Async | 23.81 fps | 21.69 fps | `336.0 ms` (`39.02 dB` PSNR) | 34.3 s | 14.21 GiB |
+| PyTorch/Triton FP8 + LightVAE + CG + Async | 31.16 fps | 28.53 fps | `256.7 ms` (`36.93–37.17 dB` PSNR) | 33.9 s | 10.20 GiB |
+| **Pure C++/CUDA Native FP8 + cuDNN 9 (Serial)** | **31.97 fps** | **31.02 fps** | **`250.2 ms` (Enc 84.5 + DiT 132.3 + Dec 32.5)** | **2.26 s** | **10.72 GiB** |
+| **Pure C++/CUDA Native FP8 + cuDNN 9 (Async 2-Stream)** | **35.86 fps** | **33.72 fps** | **`223.1 ms` (4.70× faster than official)** | **2.24 s** | **10.72 GiB** |
 
-## Key Optimizations
-1. **LightVAE 64-ch Drop-In Wan2.2 Decoder** (`45.05 dB PSNR`, 220/220 exact keys): cuts 8-frame causal VAE decode from `485 ms → 40.5 ms` (~12× faster).
-2. **T5 CPU Offload**: encodes prompt once and frees `10.58 GiB` VRAM (steady peak only `10.17 GiB`).
-3. **Fused Triton Real-RoPE + `F.rms_norm` + Fused QKV + Fused Triton BF16→FP8+Pad+Scale**: eliminates `float64` RoPE, 90/chunk GPU→CPU syncs, and intermediate FP32 quantization buffers.
-4. **Tight Sliding KV Cache + Per-Chunk Cached-K RoPE Reuse + 3-Graph Steady CUDA Graphs**: eliminates Python/kernel launch overhead on steady chunks (`chunk >= 3`).
-5. **Async 2-Stream Overlap**: overlaps `vae_stream` (encode chunk `k+1` & decode chunk `k-1`) with high-priority `dit_stream` CUDA graph replay.
+## Pre-Quantized HuggingFace Pack
+Download the ready-to-run safetensors pack from [**`locraftapp/wearact-480p-fp8`**](https://huggingface.co/locraftapp/wearact-480p-fp8):
+- `wearact-480p-fp8-e4m3.safetensors` (`5.27 GiB`): pre-quantized FP8 E4M3 DiT (fused QKV)
+- `lightvae_wan22_64ch_decoder.safetensors` (`267 MB`): drop-in 64-ch Wan2.2 causal VAE decoder (`58.3 dB` parity, `31.6 ms / 8f` in pure cuDNN 9)
+- `wan22_vae_encoder_bf16.safetensors` (`286 MB`): pure BF16 safetensors Wan2.2 causal VAE encoder (zero `.pth` pickle dependency)
 
-## Required Model Weights
-1. **Wan2.2-TI2V-5B** base VAE + T5 encoder: [`Wan-AI/Wan2.2-TI2V-5B`](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B)
-   - Only `Wan2.2_VAE.pth`, `models_t5_umt5-xxl-enc-bf16.pth`, and `google/` tokenizer are required (base DiT shards are NOT needed).
-2. **WearAct-480p DiT**:
-   - Either official BF16 [`TaobaoTmall-AlgorithmProducts/WearAct-480p`](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p) (`model.safetensors`, quantized online to FP8 in `<1s`),
-   - Or pre-quantized FP8 E4M3 (`wearact-480p-fp8-e4m3.safetensors`, exported via `export_fp8.py`).
-3. **LightVAE 64-ch Wan2.2 Decoder** (optional, strongly recommended for >=24 FPS):
-   - Apache-2.0 pruned 64-ch Wan2.2-TI2V-5B decoder (`lightvae_wan22_64ch_decoder.safetensors` / `vidu_s3_lightvae_decoder_pruned.safetensors`).
+## 1. Pure C++/CUDA Native Engine (`native/`)
 
-## Quickstart
+### Build (CUDA 12.8 + cuDNN 9, zero LibTorch)
+```bash
+cmake -S engines/nvidia/wearact/native -B build-wearact \
+  -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_ARCHITECTURES=120 \
+  -DLOCAVATAR_CUDNN_ROOT=/path/to/cudnn9
+cmake --build build-wearact -j
+```
+*(Use `-DCMAKE_CUDA_ARCHITECTURES=89` for RTX 4090.)*
 
-### 1. Run Real-Time Streaming Inference (31 FPS on RTX 5090)
+### Encode Prompt Once (Optional, 4 MB output)
+```bash
+python engines/nvidia/wearact/encode_prompt.py \
+  --base-dir /path/to/Wan2.2-TI2V-5B \
+  --prompt "Replace the person's top with the jacket in [image1], preserving identity, pose, and background." \
+  --out prompt_embeds.safetensors
+```
+
+### Run Pure C++/CUDA Real-Time Streaming (35.86 FPS on RTX 5090)
+```bash
+./build-wearact/bin/wearact_native \
+  --dit /path/to/wearact-480p-fp8-e4m3.safetensors \
+  --vae-enc /path/to/wan22_vae_encoder_bf16.safetensors \
+  --vae-dec /path/to/lightvae_wan22_64ch_decoder.safetensors \
+  --cond prompt_embeds.safetensors \
+  --input-video /path/to/input.mp4 \
+  --ref-image /path/to/garment.png \
+  --out-mp4 output.mp4
+```
+
+## 2. PyTorch + Custom Triton Runtime (`wearact_fast.py`)
 ```bash
 python engines/nvidia/wearact/wearact_fast.py \
-  --weights-dir /path/to/WearAct_weights \
+  --base-dir /path/to/Wan2.2-TI2V-5B \
+  --ckpt /path/to/wearact-480p-fp8-e4m3.safetensors \
   --lightvae /path/to/lightvae_wan22_64ch_decoder.safetensors \
   --input-video /path/to/input.mp4 \
   --reference-image /path/to/garment.png \
   --prompt "Replace the person's top with the jacket in [image1], preserving identity, pose, and background." \
   --out-mp4 output.mp4
 ```
-
-### 2. Export Pre-Quantized FP8 E4M3 Checkpoint (Optional)
-```bash
-python engines/nvidia/wearact/export_fp8.py \
-  --src /path/to/WearAct-480p/model.safetensors \
-  --dst /path/to/wearact-480p-fp8-e4m3.safetensors
-```
-`wearact_fast.py` automatically detects pre-quantized FP8 checkpoints via `--ckpt` (or `<weights-dir>/WearAct-480p/wearact-480p-fp8-e4m3.safetensors`).
