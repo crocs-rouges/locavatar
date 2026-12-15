@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(WearActNative VERSION 0.1.0 LANGUAGES CXX CUDA)
     if(NOT CMAKE_CUDA_ARCHITECTURES)
-        set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA SM architecture (89=4090, 120=5090)")
+        set(CMAKE_CUDA_ARCHITECTURES "native" CACHE STRING "CUDA SM architecture (native, 89=4090, 90=H100, 120=5090)")
     endif()
 endif()
 

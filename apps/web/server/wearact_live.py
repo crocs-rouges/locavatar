@@ -23,15 +23,36 @@ WEARACT_DIR = REPO_ROOT / "engines" / "nvidia" / "wearact"
 ALLOWED_PRESET_FILES = {"input.mp4", "reference.png", "reference.jpg", "native_cpp.mp4", "official_bf16.mp4"}
 
 
+def _detect_gpu_arch_tag() -> str | None:
+    try:
+        import subprocess
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            text=True, timeout=3, stderr=subprocess.DEVNULL,
+        ).strip().splitlines()
+        if out:
+            return "sm" + out[0].strip().replace(".", "")
+    except Exception:
+        return None
+    return None
+
+
 def _default_native_bin() -> Path | None:
     env_bin = os.environ.get("WEARACT_NATIVE_BIN", "").strip()
     if env_bin:
         return Path(env_bin)
-    for cand in (
+    candidates: list[Path] = []
+    arch = _detect_gpu_arch_tag()
+    if arch:
+        candidates.append(REPO_ROOT / f"build-wearact-{arch}" / "bin" / "wearact_native")
+    candidates.extend([
         REPO_ROOT / "build-wearact-sm120" / "bin" / "wearact_native",
+        REPO_ROOT / "build-wearact-sm89" / "bin" / "wearact_native",
+        REPO_ROOT / "build-wearact-sm90" / "bin" / "wearact_native",
         REPO_ROOT / "build-wearact" / "bin" / "wearact_native",
         REPO_ROOT / "build" / "bin" / "wearact_native",
-    ):
+    ])
+    for cand in candidates:
         if cand.is_file():
             return cand
     return None

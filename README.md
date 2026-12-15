@@ -286,7 +286,7 @@ MODELS="$PWD/models/avatar-mini-int4" VENV="$PWD/.venv" \
 huggingface-cli download locraftapp/wearact-480p-fp8 --local-dir models/wearact-480p-fp8
 
 # 2. Build standalone pure C++20/CUDA 12.8 engine (zero Python, zero LibTorch; arch=89 for 4090, 120 for 5090)
-cudnn_root=$(.venv/bin/python -c 'import nvidia.cudnn, pathlib; print(pathlib.Path(nvidia.cudnn.__file__).parent)')
+cudnn_root=$(.venv/bin/python -c 'import nvidia.cudnn; print(list(nvidia.cudnn.__path__)[0])')
 cmake -S engines/nvidia/wearact/native -B build-wearact-sm120 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CUDA_ARCHITECTURES=120 -DLOCAVATAR_CUDNN_ROOT="$cudnn_root"
 cmake --build build-wearact-sm120 --target wearact_native -j "$(nproc)"

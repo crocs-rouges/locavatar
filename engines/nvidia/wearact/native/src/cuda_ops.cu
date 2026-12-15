@@ -53,6 +53,7 @@ struct Fp8Plan {
     cublasLtMatrixLayout_t b_desc = nullptr;
     cublasLtMatrixLayout_t c_desc = nullptr;
     cublasLtMatmulAlgo_t algo{};
+    bool fused_bias = false;
     bool valid = false;
 
     ~Fp8Plan() {
@@ -91,25 +92,25 @@ struct BlasContext::Impl {
         auto it = fp8_plans.find(key);
         if (it != fp8_plans.end()) return it->second;
 
-        auto* plan = new Fp8Plan();
-        cublas_check(cublasLtMatmulDescCreate(&plan->op_desc, CUBLAS_COMPUTE_32F, CUDA_R_32F), "MatmulDescCreate");
-        cublasOperation_t op_t = CUBLAS_OP_T;
-        cublasOperation_t op_n = CUBLAS_OP_N;
-        cublas_check(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t)), "TRANSA");
-        cublas_check(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n)), "TRANSB");
-        int8_t fast_accum = 1;
-        cublas_check(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &fast_accum, sizeof(fast_accum)), "FAST_ACCUM");
-        if (has_bias) {
-            cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-            cudaDataType_t bias_type = CUDA_R_16BF;
-            cublas_check(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue)), "EPILOGUE");
-            cublas_check(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type)), "BIAS_DTYPE");
-        }
-
         // Column-major view of row-major Y[M_pad, N] = X[M_pad, K] @ W[N, K]^T:
         // A = W stored as col-major [K, N], opA = T -> [N, K]
         // B = X stored as col-major [K, M_pad], opB = N -> [K, M_pad]
         // C/D = Y stored as col-major [N, M_pad]
+        // On Ada Lovelace (sm_89, RTX 4090), some cuBLASLt versions / shapes lack a fused
+        // CUBLASLT_EPILOGUE_BIAS heuristic for FP8->BF16; automatically fall back to
+        // CUBLASLT_EPILOGUE_DEFAULT + separate BF16 bias-add kernel (and FAST_ACCUM=0 if needed).
+        struct Attempt {
+            int8_t fast_accum;
+            bool try_fused_bias;
+        };
+        const Attempt attempts[] = {
+            {1, has_bias},
+            {1, false},
+            {0, has_bias},
+            {0, false},
+        };
+
+        auto* plan = new Fp8Plan();
         cublas_check(cublasLtMatrixLayoutCreate(&plan->a_desc, CUDA_R_8F_E4M3, K, N, K), "Layout A");
         cublas_check(cublasLtMatrixLayoutCreate(&plan->b_desc, CUDA_R_8F_E4M3, K, M_pad, K), "Layout B");
         cublas_check(cublasLtMatrixLayoutCreate(&plan->c_desc, CUDA_R_16BF, N, M_pad, N), "Layout C");
@@ -119,19 +120,45 @@ struct BlasContext::Impl {
         cublas_check(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                           &workspace_bytes, sizeof(workspace_bytes)), "PrefWS");
 
-        cublasLtMatmulHeuristicResult_t heur{};
-        int returned = 0;
-        cublas_check(cublasLtMatmulAlgoGetHeuristic(
-            cublas_lt, plan->op_desc, plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
-            pref, 1, &heur, &returned), "AlgoGetHeuristic");
+        bool found = false;
+        for (const auto& att : attempts) {
+            if (!has_bias && att.try_fused_bias) continue;
+            cublasLtMatmulDesc_t desc = nullptr;
+            if (cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) continue;
+            cublasOperation_t op_t = CUBLAS_OP_T;
+            cublasOperation_t op_n = CUBLAS_OP_N;
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_t, sizeof(op_t));
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_n, sizeof(op_n));
+            cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_FAST_ACCUM, &att.fast_accum, sizeof(att.fast_accum));
+            if (att.try_fused_bias) {
+                cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
+                cudaDataType_t bias_type = CUDA_R_16BF;
+                cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue, sizeof(epilogue));
+                cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE, &bias_type, sizeof(bias_type));
+            }
+            cublasLtMatmulHeuristicResult_t heurs[8]{};
+            int returned = 0;
+            cublasStatus_t st = cublasLtMatmulAlgoGetHeuristic(
+                cublas_lt, desc, plan->a_desc, plan->b_desc, plan->c_desc, plan->c_desc,
+                pref, 8, heurs, &returned);
+            if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                plan->op_desc = desc;
+                plan->algo = heurs[0].algo;
+                plan->fused_bias = att.try_fused_bias;
+                plan->valid = true;
+                found = true;
+                break;
+            }
+            cublasLtMatmulDescDestroy(desc);
+        }
         cublasLtMatmulPreferenceDestroy(pref);
-        if (returned == 0) {
+
+        if (!found) {
             delete plan;
             throw std::runtime_error("cuBLASLt returned no FP8 heuristic for M=" + std::to_string(M_pad) +
-                                     " N=" + std::to_string(N) + " K=" + std::to_string(K));
+                                     " N=" + std::to_string(N) + " K=" + std::to_string(K) +
+                                     " (requires Ada sm_89+ / Hopper sm_90+ / Blackwell sm_120+)");
         }
-        plan->algo = heur.algo;
-        plan->valid = true;
         fp8_plans.emplace(key, plan);
         return plan;
     }
@@ -154,7 +181,7 @@ void BlasContext::fp8_gemm(
     Fp8Plan* plan = impl_->get_or_create_plan(M_pad, N, K, bias != nullptr);
     cublas_check(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale, sizeof(w_scale)), "A_SCALE");
     cublas_check(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_scale, sizeof(x_scale)), "B_SCALE");
-    if (bias != nullptr) {
+    if (bias != nullptr && plan->fused_bias) {
         cublas_check(cublasLtMatmulDescSetAttribute(plan->op_desc, CUBLASLT_MATMUL_DESC_BIAS_POINTER, &bias, sizeof(bias)), "BIAS_PTR");
     }
     const float alpha = 1.0f;
@@ -172,6 +199,9 @@ void BlasContext::fp8_gemm(
         impl_->workspace,
         impl_->workspace_bytes,
         stream), "cublasLtMatmul FP8");
+    if (bias != nullptr && !plan->fused_bias) {
+        launch_add_bias_bf16(y_bf16, bias, M_pad, N, stream);
+    }
 }
 
 void BlasContext::bf16_gemm(
