@@ -2,9 +2,9 @@
 
 [English](../README.md) · [简体中文](../README.zh-CN.md)
 
-The two reels use the archived `native_480_ld.mp4` clips and corresponding `results.json` entries in report order. Both VAE stages use 24 channels. Timings belong to the recorded runs. Playback is 24 FPS. Engine E2E includes skipped frames in the numerator and excludes external person detection and video packaging. The two sets use different inputs and runs, so their means cannot isolate the gain from FP8 optimization.
+The two reels use the archived `native_480_ld.mp4` clips and corresponding `results.json` entries in report order. Both VAE stages use 24 channels. Timings belong to the recorded runs. The VRAM figure is the device memory in use at the end of inference. Playback is 24 FPS. Engine E2E includes skipped frames in the numerator and excludes external person detection and video packaging. The two sets use different inputs and runs, so their means cannot isolate the gain from FP8 optimization.
 
-两组合集按报告顺序读取原生 480p 的 Light 24 通道编码与解码结果。视频按 24 FPS 播放，表中速度取自原始推理记录。引擎 E2E 按总帧数计算，包含门控跳过的帧，未计外部检测和视频封装耗时。两组输入及运行条件不同，均值之差不能用来衡量 FP8 优化收益。
+两组合集按报告顺序读取原生 480p 的 Light 24 通道编码与解码结果。视频按 24 FPS 播放，表中速度取自原始推理记录，显存为推理结束时的设备用量。引擎 E2E 按总帧数计算，包含门控跳过的帧，未计外部检测和视频封装耗时。两组输入及运行条件不同，均值之差不能用来衡量 FP8 优化收益。
 
 Genjutsu cases 03, 06 and 08 have 115, 116 and 114 decodable frames respectively, versus 125 in the timing records. Each pair ends at the last shared frame. Case 12 and the official examples have no output audio.
 

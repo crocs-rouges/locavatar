@@ -16,9 +16,9 @@
 </div>
 
 <p align="center">
-  <a href="docs/videos/overview-en.mp4"><img src="docs/images/overview-en.gif" width="496" alt="S3 · H3 · WearAct · Loxi-Edit" /></a>
+  <a href="docs/videos/overview-en.mp4"><img src="docs/images/overview-en.gif" width="720" alt="S3 · H3 · WearAct · Loxi-Edit" /></a>
   <br />
-  <a href="docs/videos/overview-en.mp4"><strong>▶ Watch all four models with sound · 15 s</strong></a>
+  <a href="docs/videos/overview-en.mp4"><strong>▶ Watch the four demo interfaces side by side · 22 s</strong></a>
 </p>
 
 ---
@@ -39,8 +39,8 @@
 
 | Model | Showcase |
 | --- | --- |
-| Vidu S3 Avatar Mini | [▶ Portrait reel · 26 s](https://files.locraft.app/locavatar/demo-en.mp4) |
-| SenseNova-Realita H3 | [▶ Web dialogue · 36 s](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4) |
+| Vidu S3 Avatar Mini | [▶ Voice Avatar UI showcase · 26 s](docs/videos/demo-en.mp4) |
+| SenseNova-Realita H3 | [▶ Voice Avatar UI showcase · 6 cases](docs/videos/h3-avatar-showcase-en.mp4) · [Web dialogue · 36 s](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4) |
 
 ## Three-Engine Side-by-Side Comparison (RTX 5090 & RTX 4090)
 
@@ -110,7 +110,7 @@ All 6 official WearAct cases (bundled `dance_01`/`dance_02` + `WearAct-Bench` di
 
 ## Video character swap · Loxi-Edit
 
-Choose a driving clip and a target portrait. Each reel shows both inputs beside the generated video, with timings and GPU memory for each case.
+The Swap demo reels show the target character reference in the sidebar and play the source video and swapped result in sync. The sidebar shows the active case, measured speed and GPU memory.
 
 | Showcase · RTX 5090 | Cases | Steady FPS | E2E FPS | VRAM |
 | --- | ---: | ---: | ---: | ---: |

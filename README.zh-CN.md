@@ -16,9 +16,9 @@
 </div>
 
 <p align="center">
-  <a href="docs/videos/overview-zh.mp4"><img src="docs/images/overview-zh.gif" width="496" alt="S3 · H3 · WearAct · Loxi-Edit" /></a>
+  <a href="docs/videos/overview-zh.mp4"><img src="docs/images/overview-zh.gif" width="720" alt="S3 · H3 · WearAct · Loxi-Edit" /></a>
   <br />
-  <a href="docs/videos/overview-zh.mp4"><strong>▶ 播放四模型同屏有声合集 · 15 秒</strong></a>
+  <a href="docs/videos/overview-zh.mp4"><strong>▶ 播放四模型界面同屏合集 · 22 秒</strong></a>
 </p>
 
 ---
@@ -39,8 +39,8 @@
 
 | 模型 | 演示视频 |
 | --- | --- |
-| Vidu S3 Avatar Mini | [▶ 真人形象合集 · 22 秒](https://files.locraft.app/locavatar/demo-zh.mp4) |
-| SenseNova-Realita H3 | [▶ 网页对话演示 · 30 秒](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_zh_480x2_ui.mp4) |
+| Vidu S3 Avatar Mini | [▶ 带界面数字人合集 · 22 秒](docs/videos/demo-zh.mp4) |
+| SenseNova-Realita H3 | [▶ 带界面数字人合集 · 6 例](docs/videos/h3-avatar-showcase-zh.mp4) · [网页对话演示 · 30 秒](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_zh_480x2_ui.mp4) |
 
 ## 三引擎同屏对比（RTX 5090 & RTX 4090）
 
@@ -110,7 +110,7 @@ LocAvatar 现已新增**纯 C++20/CUDA 12.8 原生流式视频换衣引擎（`we
 
 ## 实时视频换人 · Loxi-Edit
 
-用一段驱动视频和一张目标人物参考图即可换人。合集同屏展示原视频、参考图和生成结果，并逐例标注速度与显存。
+换人合集在 DEMO 界面中同步播放原视频和换人结果，侧栏展示当前案例、目标人物参考图，以及实测帧率和显存。
 
 | 合集 · RTX 5090 | 案例数 | 稳态 FPS | E2E FPS | 显存 |
 | --- | ---: | ---: | ---: | ---: |
