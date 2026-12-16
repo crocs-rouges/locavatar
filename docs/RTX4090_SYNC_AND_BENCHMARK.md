@@ -291,3 +291,48 @@ export LD_LIBRARY_PATH="$(.venv/bin/python -c 'import glob, site; print(":".join
 - 实时数字人 Demo：`http://<host>:8894/`
 - 全量评测报告：`http://<host>:8894/benchmark/report.html`
 - 36L vs FAST8 对比：`http://<host>:8894/benchmark/realita_36l_vs_fast8.html`
+
+## Loxi-Edit
+
+以下为 RTX 4090 复现步骤，尚未在该卡上实测换人。上文的数字人评测结果不适用于 Loxi-Edit。使用独立工作树保留现有分支，并在 4090 主机重新编译 SM89。需要 CUDA 12.8、cuDNN 9 开发文件、CMake 3.25+、Ninja 和 FFmpeg。
+
+在 4090 的现有仓库中执行以下命令。将模型目录指向按[导出说明](../engines/nvidia/loxi-edit/README.md)准备的四个 safetensors 文件。
+
+```bash
+git fetch origin loxi-edit
+git worktree add --detach ../locavatar-loxi-4090 FETCH_HEAD
+cd ../locavatar-loxi-4090
+git merge-base --is-ancestor b4b8996 HEAD && git merge-base --is-ancestor fe67f37 HEAD
+git rev-parse HEAD
+nvidia-smi --query-gpu=name,driver_version,memory.total --format=csv
+cmake -S engines/nvidia/loxi-edit/native -B build-loxi-sm89 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=89
+cmake --build build-loxi-sm89 --target loxi_native -j4
+```
+
+前两次提交检查分别对应 FP8 优化与空镜门控。若检查失败，请先核对分支。使用同一段含空镜的 24 FPS 驱动视频和参考图，保持原生 480p、LightVAE 24 通道、帧数与预热次数一致。检测脚本需要 NumPy、PyTorch 和 torchvision，首次使用可能下载 SSDLite 权重。
+
+```bash
+set -eo pipefail
+export LOXI_FP8_DIR=/path/to/Loxi-Edit-FP8
+mkdir -p runs/loxi-4090
+args=(--high "$LOXI_FP8_DIR/loxi_high_fp8_e4m3.safetensors"
+      --low "$LOXI_FP8_DIR/loxi_low_fp8_e4m3.safetensors"
+      --vae "$LOXI_FP8_DIR/lightvaew2_1_bf16.safetensors"
+      --input-video driving.mp4 --ref-image target.png
+      --width 480 --height 832 --max-frames 125 --warmup 1)
+python engines/nvidia/loxi-edit/person_gate.py --input-video driving.mp4 \
+  --width 480 --height 832 --max-frames 125 > runs/loxi-4090/gate.json
+segments=$(python -c 'import json; print(json.load(open("runs/loxi-4090/gate.json"))["arg"])')
+for mode in baseline gated; do
+  extra=()
+  if [[ $mode == gated ]]; then
+    if [[ -z $segments ]]; then echo "未检测到可跳过区间，跳过门控对照"; continue; fi
+    extra=(--active-segments "$segments")
+  fi
+  build-loxi-sm89/bin/loxi_native "${args[@]}" "${extra[@]}" \
+    --out-mp4 "runs/loxi-4090/$mode.mp4" | tee "runs/loxi-4090/$mode.log"
+done
+```
+
+检查片头空镜、人物入场、遮挡和重新出现时的画面，核对输出帧数及音画时长。保存每次日志中的 GPU 型号、`vae_dim`、`steady_fps`、`e2e_fps` 和 `vram_used_gib`。门控区间使用从零开始的帧号，包含两端，例如 `29:124`。检测耗时单独记录。

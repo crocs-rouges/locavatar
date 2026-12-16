@@ -375,6 +375,13 @@ def main() -> None:
     )
     svc.register_routes(app)
 
+    try:
+        import loxi_live
+        swap_svc = loxi_live.LoxiSwapService()
+        swap_svc.register_routes(app)
+    except Exception:
+        pass
+
     async def index(_req: web.Request) -> web.StreamResponse:
         return web.FileResponse(args.dist / "index.html")
 
