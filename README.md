@@ -9,6 +9,7 @@
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
+[![Loxi-Edit](https://img.shields.io/badge/HF-loxi--edit--fp8-2563eb.svg)](https://huggingface.co/locraftapp/loxi-edit-fp8)
 [![License](https://img.shields.io/badge/License-Vidu%20S3%20%26%20MiniMax%20H3-green.svg)](THIRD_PARTY_NOTICES.md)
 
 **English** | [简体中文](README.zh-CN.md)
@@ -136,10 +137,11 @@ Both reels use native 480×832 or 832×480 C++/CUDA FP8 with a 24-channel LightV
 
 ### Run a swap · CLI & Web Demo
 
-Follow the [weight export guide](engines/nvidia/loxi-edit/README.md) to prepare both FP8 stages and both VAE files. Use CUDA 12.8, cuDNN 9 and FFmpeg. Set `arch=89` for RTX 4090.
+Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli) and run the commands from the LocAvatar repository root. The [FP8 pack](https://huggingface.co/locraftapp/loxi-edit-fp8) contains both DiT stages and both VAEs (2.83 GiB). The [engine guide](engines/nvidia/loxi-edit/README.md#export-from-the-upstream-weights) also covers exporting from the upstream weights. Building the engine requires CUDA 12.8, cuDNN 9 development files, CMake 3.25+, Ninja and FFmpeg. Set `arch=89` for RTX 4090.
 
 ```bash
 arch=120
+hf download locraftapp/loxi-edit-fp8 --local-dir models/Loxi-Edit-FP8 --exclude "demos/*"
 export LOXI_FP8_DIR="$PWD/models/Loxi-Edit-FP8"
 cmake -S engines/nvidia/loxi-edit/native -B build-loxi-sm$arch -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=$arch
@@ -153,14 +155,16 @@ export LOXI_NATIVE_BIN="$PWD/build-loxi-sm$arch/bin/loxi_native"
   --max-frames 125 --out-mp4 swapped.mp4
 ```
 
-For the web interface, use Node.js 22+ and a Python environment with aiohttp. The optional person gate uses NumPy, PyTorch and torchvision.
+For the web demo, keep the exported paths above and use Node.js 22+ and Python 3.10+. The optional person gate uses NumPy, PyTorch and torchvision.
 
 ```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install aiohttp
 (cd apps/web && npm ci && npm run build)
 LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.0.1 --port 8894
 ```
 
-Open [Live Swap · Loxi-Edit](http://127.0.0.1:8894/?mode=swap), upload both files, choose a resolution and run. Use the CLI above for the exact Light 24-ch configuration. The default web preset renders at 384×672 and upscales to 480×832 with CAS.
+Open [Live Swap · Loxi-Edit](http://127.0.0.1:8894/?mode=swap), upload the driving video and target image, and select **480×832 (Native 480p · Light 24-ch)** to match the CLI. The default web preset renders at 384×672 and upscales to 480×832 with CAS.
 
 ---
 
@@ -403,7 +407,7 @@ LocAvatar builds on and draws inspiration from the following open-source models,
 | **Video Avatar Models** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3) ([HF](https://huggingface.co/GensPI/Vidu-S3)) | 2-stage Avatar Mini backbone + Refiner + LightVAE (`locraftapp/vidu-s3-avatar-mini-int4`) |
 | | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita) ([HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)) | 4-step causal streaming H3 avatar DiT (`locraftapp/h3-realtime`) |
 | | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) & [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | Base H3 architecture, 36L Video/Audio VAEs, and 2-step DWD adapter |
-| **Character swap** | [Loxi-Edit](https://github.com/Soul-AILab/Loxi-Edit) · [HF](https://huggingface.co/Soul-AILab/Loxi-Edit) · [LightVAE](https://huggingface.co/lightx2v/Autoencoders) | Dual-stage FP8 video editing and 24-channel VAE |
+| **Character swap** | [Loxi-Edit](https://github.com/Soul-AILab/Loxi-Edit) · [HF](https://huggingface.co/Soul-AILab/Loxi-Edit) · [LightVAE](https://huggingface.co/lightx2v/Autoencoders) | Dual-stage FP8 video editing and 24-channel VAE (`locraftapp/loxi-edit-fp8`) |
 | **Virtual Try-On** | [WearAct-480p](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct) ([HF](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p)) | 5B causal TokenCat streaming video try-on DiT (`locraftapp/wearact-480p-fp8`, pure C++/CUDA FP8 + 64-ch LightVAE) |
 | **Fast Video VAEs** | [Sol-H3-VAE (24L)](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 24-layer non-causal shifted-window H3 video decoder (`--vae sol24`) |
 | | [FastH3 (8L)](https://huggingface.co/locraftapp/h3-realtime) & [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) | 8-layer streaming H3 decoder (`--vae fast8`) and Vidu S3 image encoder |

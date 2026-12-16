@@ -32,43 +32,55 @@ Standalone pure **C++20 / CUDA 12.8** native streaming video character-replaceme
 
 > **Quantization note (why FP8 E4M3 is preferred over W4A4 NVFP4 on Loxi-Edit 1.3B)**: Calibrated mixed-precision SM120 NVFP4 (`H16 + Four-Over-Six + SVDQuant-r32`) was evaluated on `self_attn.qkv`, `ffn.0`, and `ffn.2` (262k calibrated tokens/layer). On this compact `dim=1536` 1.3B DiT, FP8 GEMMs are already fast enough that W4A4+SVDQuant-r32 only saved `5.5 ms/chunk` (`+3%`) while 4-bit activation quantization dropped parity SNR by `~6.7 dB` (`17.4→10.7 dB`) and introduced visible ghosting/bleaching on high-contrast 2D anime and `LightDec`. The lossless Full-FP8 optimizations above (`quant_v_int8_nhd` + exact 29-token Cross-Attention + fused KV shift/RoPE) achieve a larger speedup (`-6.0 ms/chunk`) with **zero quality loss** on both RTX 5090 and RTX 4090.
 
-## 1. Export Pre-Quantized FP8 + Pure Safetensors Pack (`2.83 GiB`)
+## 1. Get the pre-quantized FP8 weights (2.83 GiB)
 
-Download upstream weights from [`Soul-AILab/Loxi-Edit`](https://huggingface.co/Soul-AILab/Loxi-Edit) and optional fast encoder [`lightvaew2_1.safetensors`](https://huggingface.co/lightx2v/Autoencoders), then run:
+Install the [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/en/guides/cli) and download the [FP8 pack](https://huggingface.co/locraftapp/loxi-edit-fp8) from the LocAvatar repository root.
+
+```bash
+hf download locraftapp/loxi-edit-fp8 --local-dir models/Loxi-Edit-FP8 --exclude "demos/*"
+```
+
+### Export from the upstream weights
+
+Download the `high_noise_model` and `low_noise_model` Safetensors files and `Wan2.1_VAE.pth` from [Soul-AILab/Loxi-Edit](https://huggingface.co/Soul-AILab/Loxi-Edit), [`replace.npz`](https://github.com/Soul-AILab/Loxi-Edit/blob/main/replace.npz) from GitHub, and [`lightvaew2_1.safetensors`](https://huggingface.co/lightx2v/Autoencoders/blob/main/lightvaew2_1.safetensors) from LightX2V. Run the exporter with NumPy, Safetensors and a PyTorch version that supports `float8_e4m3fn`.
 
 ```bash
 python engines/nvidia/loxi-edit/export_fp8.py \
-  --loxi-dir /path/to/Loxi-Edit-weights \
+  --ckpt-dir /path/to/Loxi-Edit-weights \
   --replace-npz /path/to/Loxi-Edit/replace.npz \
-  --light-vae /path/to/lightvaew2_1.safetensors \
-  --out-dir /path/to/Loxi-Edit-FP8
+  --lightvae /path/to/lightvaew2_1.safetensors \
+  --out-dir models/Loxi-Edit-FP8
 ```
 
-This writes 4 standalone `.safetensors` files:
+The directory contains four Safetensors files.
+
 - `loxi_high_fp8_e4m3.safetensors` (`1.29 GiB`)
 - `loxi_low_fp8_e4m3.safetensors` (`1.29 GiB`)
-- `wan21_vae_bf16.safetensors` (`242 MB`, 96-ch full Wan2.1 causal 3D VAE)
-- `lightvaew2_1_bf16.safetensors` (`15 MB`, 24-ch fast causal 3D VAE encoder)
+- `wan21_vae_bf16.safetensors` (`242 MiB`, 96-ch full Wan2.1 causal 3D VAE)
+- `lightvaew2_1_bf16.safetensors` (15 MiB, 24-channel LightVAE encoder and decoder)
 
 ## 2. Build Native Binary
 
-For **RTX 5090 (`sm_120`)** (or pass `-DCMAKE_CUDA_ARCHITECTURES=89` for **RTX 4090 (`sm_89`)**):
+Install CUDA 12.8, cuDNN 9 development files, CMake 3.25+, Ninja and FFmpeg. Set `arch=89` to build for RTX 4090.
 
 ```bash
-cmake -S engines/nvidia/loxi-edit/native -B build-loxi-sm120 -G Ninja \
+arch=120
+cmake -S engines/nvidia/loxi-edit/native -B build-loxi-sm$arch -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_CUDA_ARCHITECTURES=120
-cmake --build build-loxi-sm120 --target loxi_native -j "$(nproc)"
+  -DCMAKE_CUDA_ARCHITECTURES=$arch
+cmake --build build-loxi-sm$arch --target loxi_native -j "$(nproc)"
+export LOXI_NATIVE_BIN="$PWD/build-loxi-sm$arch/bin/loxi_native"
+export LOXI_FP8_DIR="$PWD/models/Loxi-Edit-FP8"
 ```
 
 ## 3. CLI Usage
 
 ```bash
-./build-loxi-sm120/bin/loxi_native \
-  --high /path/to/Loxi-Edit-FP8/loxi_high_fp8_e4m3.safetensors \
-  --low  /path/to/Loxi-Edit-FP8/loxi_low_fp8_e4m3.safetensors \
-  --vae-enc /path/to/Loxi-Edit-FP8/lightvaew2_1_bf16.safetensors \
-  --vae-dec /path/to/Loxi-Edit-FP8/wan21_vae_bf16.safetensors \
+"$LOXI_NATIVE_BIN" \
+  --high "$LOXI_FP8_DIR/loxi_high_fp8_e4m3.safetensors" \
+  --low "$LOXI_FP8_DIR/loxi_low_fp8_e4m3.safetensors" \
+  --vae-enc "$LOXI_FP8_DIR/lightvaew2_1_bf16.safetensors" \
+  --vae-dec "$LOXI_FP8_DIR/wan21_vae_bf16.safetensors" \
   --input-video driving.mp4 \
   --ref-image target_person.png \
   --width 384 --height 672 --max-frames 125 \
@@ -88,10 +100,13 @@ Key flags:
 
 ## 4. LocAvatar Web Demo (`实时换人 · Loxi-Edit`)
 
+Keep `LOXI_NATIVE_BIN` and `LOXI_FP8_DIR` exported from step 2. Use Node.js 22+ and Python 3.10+.
+
 ```bash
-LOXI_FP8_DIR=/path/to/Loxi-Edit-FP8 \
-LOXI_PRESETS_DIR=/path/to/presets \
-PORT=8894 ./apps/web/run-loxi-demo.sh
+python3 -m venv .venv
+.venv/bin/python -m pip install aiohttp
+(cd apps/web && npm ci && npm run build)
+LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.0.1 --port 8894
 ```
 
-Then open `http://localhost:8894/?mode=swap` (or switch tabs in the top bar between **Voice Avatar**, **Live Try-On · WearAct**, and **Live Swap · Loxi-Edit**).
+Open [Live Swap · Loxi-Edit](http://127.0.0.1:8894/?mode=swap) and upload a driving video and a target image. Set `LOXI_PRESETS_DIR` before launch if you have local presets. The optional person gate uses NumPy, PyTorch and torchvision.
