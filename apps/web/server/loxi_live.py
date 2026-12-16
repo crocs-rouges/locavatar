@@ -23,6 +23,7 @@ ALLOWED_PRESET_FILES = {
     "reference.png",
     "reference.jpg",
     "output_480_rt.mp4",
+    "output_480_light.mp4",
     "output_384.mp4",
     "output_480.mp4",
     "output_320.mp4",
@@ -31,6 +32,7 @@ ALLOWED_PRESET_FILES = {
 
 # Each resolution bucket maps to (infer_w, infer_h, out_w, out_h, cas_strength)
 RESOLUTION_BUCKETS: dict[str, tuple[int, int, int, int, float]] = {
+    "480p_light": (480, 832, 480, 832, 0.0),
     "480p_rt": (384, 672, 480, 832, 0.38),
     "384x672": (384, 672, 384, 672, 0.0),
     "480x832": (480, 832, 480, 832, 0.0),
@@ -151,6 +153,7 @@ class LoxiSwapService:
             cached_outputs: dict[str, str] = {}
             cached_metrics_by_res: dict[str, Any] = {}
             for key, fname in (
+                ("480p_light", "output_480_light.mp4"),
                 ("480p_rt", "output_480_rt.mp4"),
                 ("384x672", "output_384.mp4"),
                 ("480x832", "output_480.mp4"),
@@ -280,6 +283,7 @@ class LoxiSwapService:
 
         # Optional cached fast-path for unmodified presets
         res_fname = {
+            "480p_light": "output_480_light.mp4",
             "480p_rt": "output_480_rt.mp4",
             "384x672": "output_384.mp4",
             "480x832": "output_480.mp4",
@@ -310,6 +314,10 @@ class LoxiSwapService:
             self.busy = True
             try:
                 high_p, low_p, enc_p, dec_p = self._model_paths()  # type: ignore[misc]
+                if resolution == "480p_light":
+                    if enc_p == dec_p:
+                        raise web.HTTPBadRequest(text="Light 24-ch requires lightvaew2_1_bf16.safetensors")
+                    dec_p = enc_p
                 env = dict(os.environ)
                 cudnn_dir = _default_cudnn_lib_dir()
                 if cudnn_dir:
