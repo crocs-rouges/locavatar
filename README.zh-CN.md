@@ -419,5 +419,5 @@ LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化�
 ## 交流群
 
 <p align="center">
-  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.png" width="240" alt="扫码加入 LocAvatar 微信交流群" />
+  <img src="assets/demo/locavatar%E4%BA%A4%E6%B5%81%E7%BE%A4.JPG" width="240" alt="扫码加入 LocAvatar 微信交流群" />
 </p>
