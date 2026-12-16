@@ -296,7 +296,7 @@ export LD_LIBRARY_PATH="$(.venv/bin/python -c 'import glob, site; print(":".join
 
 以下为 RTX 4090 复现步骤，尚未在该卡上实测换人。上文的数字人评测结果不适用于 Loxi-Edit。使用独立工作树保留现有分支，并在 4090 主机重新编译 SM89。需要 CUDA 12.8、cuDNN 9 开发文件、CMake 3.25+、Ninja 和 FFmpeg。
 
-在 4090 的现有仓库中执行以下命令。将模型目录指向按[导出说明](../engines/nvidia/loxi-edit/README.md)准备的四个 safetensors 文件。
+在 4090 的现有仓库中执行以下命令。安装 Hugging Face CLI 后，可下载 [`locraftapp/loxi-edit-fp8`](https://huggingface.co/locraftapp/loxi-edit-fp8) 中的四个权重文件，也可按[导出说明](../engines/nvidia/loxi-edit/README.md#export-from-the-upstream-weights)自行生成。
 
 ```bash
 git fetch origin loxi-edit
@@ -314,7 +314,8 @@ cmake --build build-loxi-sm89 --target loxi_native -j4
 
 ```bash
 set -eo pipefail
-export LOXI_FP8_DIR=/path/to/Loxi-Edit-FP8
+hf download locraftapp/loxi-edit-fp8 --local-dir models/Loxi-Edit-FP8 --exclude "demos/*"
+export LOXI_FP8_DIR="$PWD/models/Loxi-Edit-FP8"
 mkdir -p runs/loxi-4090
 args=(--high "$LOXI_FP8_DIR/loxi_high_fp8_e4m3.safetensors"
       --low "$LOXI_FP8_DIR/loxi_low_fp8_e4m3.safetensors"
