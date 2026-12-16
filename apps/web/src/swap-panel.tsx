@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ChevronRight, Columns2, ExternalLink, Film, Gauge, Play, Sparkles, Upload, Users } from 'lucide-react';
 
 type Language = 'zh' | 'en';
-type ResolutionKey = '480p_rt' | '384x672' | '480x832' | '320x576';
+type ResolutionKey = '480p_rt' | '480p_light' | '384x672' | '480x832' | '320x576';
 
 export type SwapMetrics = {
   gpu?: string;
@@ -49,6 +49,7 @@ const swapCopy = {
     uploadRef: '上传人物图',
     resLabel: '推理分辨率（Full 96-ch Wan2.1 解码器）',
     resLabels: {
+      '480p_light': '480×832（原生 480p · Light 24 通道）',
       '480p_rt': '480×832（24 FPS 实时 · 384→480 FullDec+CAS）',
       '384x672': '384×672（24 FPS 原生）',
       '480x832': '480×832（15.5 FPS 原生 480p）',
@@ -77,6 +78,7 @@ const swapCopy = {
     uploadRef: 'Upload Character',
     resLabel: 'Resolution (Full 96-ch Wan2.1 Decoder)',
     resLabels: {
+      '480p_light': '480×832 (Native 480p · Light 24-ch)',
       '480p_rt': '480×832 (24 FPS Real-Time · 384→480 FullDec+CAS)',
       '384x672': '384×672 (24 FPS Native)',
       '480x832': '480×832 (15.5 FPS Native 480p)',
@@ -139,8 +141,8 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
           setRefPresetId(first.id);
           setActiveInputUrl(first.input_url);
           setActiveRefUrl(first.ref_url);
-          const outUrl = first.cached_outputs[defRes] || Object.values(first.cached_outputs)[0] || '';
-          const m = first.cached_metrics[defRes] || Object.values(first.cached_metrics)[0] || null;
+          const outUrl = first.cached_outputs[defRes] || '';
+          const m = first.cached_metrics[defRes] || null;
           setActiveOutputUrl(outUrl);
           setMetrics(m);
         }
@@ -153,11 +155,9 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
   const selectedPreset = presets.find(p => p.id === selectedPresetId) || null;
 
   function applyCachedFor(preset: SwapPreset | null, res: ResolutionKey) {
-    if (!preset) return;
-    if (preset.cached_outputs[res]) {
-      setActiveOutputUrl(preset.cached_outputs[res]);
-      setMetrics(preset.cached_metrics[res] || null);
-    }
+    const output = preset?.cached_outputs[res] || '';
+    setActiveOutputUrl(output);
+    setMetrics(output && preset ? preset.cached_metrics[res] || null : null);
   }
 
   function selectPreset(preset: SwapPreset) {
@@ -170,8 +170,8 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
     setActiveInputUrl(preset.input_url);
     setActiveRefUrl(preset.ref_url);
     setError('');
-    const outUrl = preset.cached_outputs[resolution] || Object.values(preset.cached_outputs)[0] || '';
-    const m = preset.cached_metrics[resolution] || Object.values(preset.cached_metrics)[0] || null;
+    const outUrl = preset.cached_outputs[resolution] || '';
+    const m = preset.cached_metrics[resolution] || null;
     setActiveOutputUrl(outUrl);
     setMetrics(m);
   }
@@ -181,16 +181,12 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
     setCustomRef(null);
     if (customRefUrl) { URL.revokeObjectURL(customRefUrl); setCustomRefUrl(''); }
     setActiveRefUrl(preset.ref_url);
-    if (preset.id === selectedPresetId && !customVideo) {
-      applyCachedFor(preset, resolution);
-    }
+    applyCachedFor(preset.id === selectedPresetId && !customVideo ? preset : null, resolution);
   }
 
   function changeResolution(res: ResolutionKey) {
     setResolution(res);
-    if (!customVideo && !customRef && selectedPreset && refPresetId === selectedPreset.id) {
-      applyCachedFor(selectedPreset, res);
-    }
+    applyCachedFor(!customVideo && !customRef && refPresetId === selectedPresetId ? selectedPreset : null, res);
   }
 
   function syncPlay() {
@@ -241,7 +237,7 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
   const vramVal = metrics?.vram_used_gib;
   const resText = metrics?.width && metrics?.height
     ? `${metrics.width} × ${metrics.height}`
-    : resolution.replace('x', ' × ');
+    : resolution.startsWith('480p_') ? '480 × 832' : resolution.replace('x', ' × ');
 
   return (
     <div className="live-layout tryon-layout">
@@ -255,7 +251,7 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
           {presets.length > 0 && (
             <div className="tryon-preset-list">
               {presets.map(p => {
-                const pm = p.cached_metrics[resolution] || Object.values(p.cached_metrics)[0];
+                const pm = p.cached_metrics[resolution];
                 return (
                   <button
                     key={p.id}
@@ -285,6 +281,7 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
               hidden
               onChange={e => {
                 const f = e.target.files?.[0] || null;
+                applyCachedFor(null, resolution);
                 setCustomVideo(f);
                 if (customVideoUrl) URL.revokeObjectURL(customVideoUrl);
                 if (f) {
@@ -330,6 +327,7 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
               hidden
               onChange={e => {
                 const f = e.target.files?.[0] || null;
+                applyCachedFor(null, resolution);
                 setCustomRef(f);
                 if (customRefUrl) URL.revokeObjectURL(customRefUrl);
                 if (f) {
@@ -352,7 +350,7 @@ export function SwapPanel({ uiLang }: { uiLang: Language }) {
               disabled={running}
               onChange={e => changeResolution(e.target.value as ResolutionKey)}
             >
-              {(['480p_rt', '384x672', '480x832', '320x576'] as ResolutionKey[]).map(rk => (
+              {(['480p_rt', '480p_light', '384x672', '480x832', '320x576'] as ResolutionKey[]).map(rk => (
                 <option key={rk} value={rk}>{t.resLabels[rk]}</option>
               ))}
             </select>
