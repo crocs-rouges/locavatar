@@ -315,7 +315,7 @@ class LoxiSwapService:
                 if cudnn_dir:
                     env["LD_LIBRARY_PATH"] = f"{cudnn_dir}:{env.get('LD_LIBRARY_PATH', '')}"
 
-                proc = await asyncio.create_subprocess_exec(
+                cmd_args = [
                     str(self.native_bin),
                     "--high", str(high_p),
                     "--low", str(low_p),
@@ -331,6 +331,31 @@ class LoxiSwapService:
                     "--max-frames", str(max_frames),
                     "--warmup", "1",
                     "--out-mp4", str(out_mp4),
+                ]
+                if os.environ.get("LOXI_PERSON_GATE", "1") != "0":
+                    gate_py = REPO_ROOT / "engines" / "nvidia" / "loxi-edit" / "person_gate.py"
+                    if gate_py.is_file():
+                        try:
+                            gproc = await asyncio.create_subprocess_exec(
+                                sys.executable, str(gate_py),
+                                "--input-video", str(in_video),
+                                "--width", str(width),
+                                "--height", str(height),
+                                "--max-frames", str(max_frames),
+                                stdout=asyncio.subprocess.PIPE,
+                                stderr=asyncio.subprocess.PIPE,
+                            )
+                            gout, _ = await gproc.communicate()
+                            if gproc.returncode == 0:
+                                gres = json.loads(gout.decode(errors="ignore").strip().splitlines()[-1])
+                                seg_arg = gres.get("arg", "")
+                                if seg_arg:
+                                    cmd_args += ["--active-segments", seg_arg]
+                        except Exception as ge:
+                            LOG.warning("person_gate skipped: %s", ge)
+
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd_args,
                     env=env,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,

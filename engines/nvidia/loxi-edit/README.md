@@ -82,6 +82,7 @@ Key flags:
 - `--out-width W --out-height H --cas <0..1>`: optional GPU Catmull-Rom Bicubic upscale + AMD FidelityFX CAS sharpening (`< 0.25 ms` on `vae_stream`), e.g. `--width 384 --height 672 --out-width 480 --out-height 832 --cas 0.38` for `~24 FPS` real-time `480×832` output with Full 96-ch decoding (note: keep latent inference resolution `>= 384` short-side so dark foreground occluders such as microphones remain intact).
 - `--no-sage`: switch self-attention from SageAttention INT8 to BF16 FlashAttention-2.
 - `--no-graph`: disable steady-state CUDA Graph capture/replay (`cid >= 5`).
+- `--active-segments <s0:e0,...>`: optional Person Presence Gate frame intervals (generated automatically by `engines/nvidia/loxi-edit/person_gate.py` or `apps/web/server/loxi_live.py`); empty opening/gap frames pass through cleanly at zero DiT cost without polluting the initial KV Attention Sink.
 - `--no-overlap`: run serial per-chunk timing (`enc` / `dit` / `dec` breakdown).
 - `--verify-parity <parity_ref.safetensors>`: verify bit-deterministic DiT SNR & decoded PSNR against PyTorch BF16 reference.
 

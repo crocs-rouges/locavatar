@@ -190,7 +190,7 @@ int run_parity_mode(const std::string& high_path, const std::string& low_path,
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string high_ckpt, low_ckpt, vae_enc_ckpt, vae_dec_ckpt, input_video, ref_image, out_mp4, parity_path;
+    std::string high_ckpt, low_ckpt, vae_enc_ckpt, vae_dec_ckpt, input_video, ref_image, out_mp4, parity_path, active_segments_arg;
     int width = 480, height = 832, out_width = 0, out_height = 0, max_frames = 125, seed = 43, warmup_runs = 1;
     float cas_strength = -1.0f;
     double fps = 24.0;
@@ -225,6 +225,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-overlap") async_overlap = false;
         else if (a == "--no-sage") use_sage = false;
         else if (a == "--no-graph") use_cuda_graph = false;
+        else if (a == "--active-segments") active_segments_arg = need("--active-segments");
         else {
             std::fprintf(stderr, "Unknown arg: %s\n", a.c_str());
             return 2;
@@ -275,7 +276,38 @@ int main(int argc, char** argv) {
     const size_t out_frame_bytes = static_cast<size_t>(out_width) * out_height * 3;
     const int total_lat = 1 + (orig_count - 1) / 4;
     const int total_chunks = std::max(1, total_lat - 1);
-    const int out_pix_total = 5 + (total_chunks - 1) * 4;
+    const bool use_segments = !active_segments_arg.empty();
+    const int out_pix_total = use_segments ? orig_count : (5 + (total_chunks - 1) * 4);
+
+    // Parse optional --active-segments "s0:e0,s1:e1,..." (or "none") for Person Presence Gate pass-through!
+    std::vector<std::pair<int, int>> active_segs;
+    if (use_segments) {
+        if (active_segments_arg != "none") {
+            size_t pos = 0;
+            while (pos < active_segments_arg.size()) {
+                size_t comma = active_segments_arg.find(',', pos);
+                std::string tok = (comma == std::string::npos) ? active_segments_arg.substr(pos)
+                                                               : active_segments_arg.substr(pos, comma - pos);
+                size_t colon = tok.find(':');
+                if (colon != std::string::npos) {
+                    int s = std::clamp(std::stoi(tok.substr(0, colon)), 0, std::max(0, orig_count - 1));
+                    int e = std::clamp(std::stoi(tok.substr(colon + 1)), s, std::max(0, orig_count - 1));
+                    active_segs.emplace_back(s, e);
+                }
+                if (comma == std::string::npos) break;
+                pos = comma + 1;
+            }
+        }
+    } else {
+        active_segs.emplace_back(0, out_pix_total - 1);
+    }
+
+    int max_seg_chunks = total_chunks;
+    for (const auto& seg : active_segs) {
+        const int L = seg.second - seg.first + 1;
+        const int L_pad = std::max(5, L + ((4 - ((L - 1) % 4)) % 4));
+        max_seg_chunks = std::max(max_seg_chunks, (L_pad - 1) / 4);
+    }
 
     cudaDeviceSynchronize();
     size_t free_b = 0, total_b = 0;
@@ -318,16 +350,16 @@ int main(int argc, char** argv) {
     // Deterministic noise pool pre-uploaded on GPU (~30 MB) + pinned vid_rgb so ALL async H2D/D2D
     // copies are 100% non-blocking (zero implicit host-stream synchronization between vae_stream & dit_stream!).
     std::mt19937 rng(seed);
-    const size_t noise_total_elems = (static_cast<size_t>(2) + std::max(0, total_chunks - 1)) * 5 * one_lat_elems;
+    const size_t noise_total_elems = (static_cast<size_t>(2) + std::max(0, max_seg_chunks - 1)) * 5 * one_lat_elems;
     std::vector<__nv_bfloat16> h_noise_all(noise_total_elems);
     fill_normal_bf16(rng, h_noise_all);
     __nv_bfloat16* d_noise_all = nullptr;
     cudaMalloc(&d_noise_all, noise_total_elems * sizeof(__nv_bfloat16));
     cudaMemcpy(d_noise_all, h_noise_all.data(), noise_total_elems * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
-    std::vector<__nv_bfloat16*> d_noise_chunk(total_chunks);
+    std::vector<__nv_bfloat16*> d_noise_chunk(max_seg_chunks);
     {
         size_t off = 0;
-        for (int cid = 0; cid < total_chunks; ++cid) {
+        for (int cid = 0; cid < max_seg_chunks; ++cid) {
             d_noise_chunk[cid] = d_noise_all + off;
             off += ((cid == 0) ? 2 : 1) * 5 * one_lat_elems;
         }
@@ -336,15 +368,27 @@ int main(int argc, char** argv) {
 
     uint8_t* h_pinned_out = nullptr;
     cudaMallocHost(&h_pinned_out, 5 * out_frame_bytes);
-    std::vector<uint8_t> out_rgb(static_cast<size_t>(out_pix_total) * out_frame_bytes);
+    std::vector<uint8_t> out_rgb;
+    if (use_segments) {
+        // Pre-fill all frames with native-resolution original driving video so inactive/empty frames pass through cleanly!
+        if (out_width == width && out_height == height) {
+            out_rgb = vid_rgb;
+        } else {
+            int out_cnt = 0;
+            out_rgb = decode_video_via_ffmpeg(input_video, out_width, out_height, orig_count, out_cnt);
+            out_rgb.resize(static_cast<size_t>(out_pix_total) * out_frame_bytes);
+        }
+    } else {
+        out_rgb.resize(static_cast<size_t>(out_pix_total) * out_frame_bytes);
+    }
 
-    auto encode_chunk_cond = [&](int cid, __nv_bfloat16* dst_cond_cfhw, cudaStream_t st) {
+    auto encode_chunk_cond = [&](const uint8_t* src_base, int cid, __nv_bfloat16* dst_cond_cfhw, cudaStream_t st) {
         const size_t hw = static_cast<size_t>(lat_h) * lat_w;
         if (cid == 0) {
             // Encode latent 0 (1 frame) + latent 1 (4 frames) and concat into [16, 2, H_lat, W_lat]
-            cudaMemcpyAsync(d_enc_pix, vid_rgb.data(), frame_bytes, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(d_enc_pix, src_base, frame_bytes, cudaMemcpyHostToDevice, st);
             vae.encode_u8_to_latent(d_enc_pix, 1, height, width, d_cond_tmp0, st);
-            cudaMemcpyAsync(d_enc_pix, vid_rgb.data() + frame_bytes, 4 * frame_bytes, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(d_enc_pix, src_base + frame_bytes, 4 * frame_bytes, cudaMemcpyHostToDevice, st);
             vae.encode_u8_to_latent(d_enc_pix, 4, height, width, d_cond_tmp1, st);
             // Pack [16, 1, hw] + [16, 1, hw] -> [16, 2, hw]
             cudaMemcpy2DAsync(dst_cond_cfhw, 2 * hw * sizeof(__nv_bfloat16),
@@ -356,7 +400,7 @@ int main(int argc, char** argv) {
         } else {
             // Latent index = cid + 1 -> pixel frames [1 + 4*cid .. 1 + 4*(cid+1))
             const int pix_start = 1 + 4 * cid;
-            cudaMemcpyAsync(d_enc_pix, vid_rgb.data() + static_cast<size_t>(pix_start) * frame_bytes,
+            cudaMemcpyAsync(d_enc_pix, src_base + static_cast<size_t>(pix_start) * frame_bytes,
                             4 * frame_bytes, cudaMemcpyHostToDevice, st);
             vae.encode_u8_to_latent(d_enc_pix, 4, height, width, dst_cond_cfhw, st);
         }
@@ -371,13 +415,23 @@ int main(int argc, char** argv) {
 
     struct ChunkStat { int cid, frames; double enc_ms, dit_ms, dec_ms, wall_ms; };
 
-    auto run_stream = [&](int n_chunks, std::vector<ChunkStat>& stats, double& total_s) {
+    auto run_stream = [&](const uint8_t* src_base, uint8_t* dst_base, int keep_frames, int n_chunks,
+                          std::vector<ChunkStat>& stats, double& total_s) {
         stats.clear();
         vae.clear_all_caches();
         dit.reset_kv_cache(dit_stream);
         vae.encode_u8_to_latent(d_ref_pix, 1, height, width, d_ref_lat, dit_stream);
         vae.clear_all_caches();
         cudaDeviceSynchronize();
+
+        auto copy_clamped = [&](int cur_pos, int got_f) {
+            const int avail = std::max(0, keep_frames - cur_pos);
+            const int ncopy = std::min(got_f, avail);
+            if (ncopy > 0) {
+                std::memcpy(dst_base + static_cast<size_t>(cur_pos) * out_frame_bytes,
+                            h_pinned_out, static_cast<size_t>(ncopy) * out_frame_bytes);
+            }
+        };
 
         auto t0_all = std::chrono::steady_clock::now();
         if (!async_overlap) {
@@ -386,7 +440,7 @@ int main(int argc, char** argv) {
                 const int f = (cid == 0) ? 2 : 1;
                 cudaDeviceSynchronize();
                 auto t0 = std::chrono::steady_clock::now();
-                encode_chunk_cond(cid, d_cond_lat[0], vae_stream);
+                encode_chunk_cond(src_base, cid, d_cond_lat[0], vae_stream);
                 cudaStreamSynchronize(vae_stream);
                 auto t1 = std::chrono::steady_clock::now();
 
@@ -402,7 +456,7 @@ int main(int argc, char** argv) {
                 }
                 cudaMemcpyAsync(h_pinned_out, d_final_pix, static_cast<size_t>(got_f) * out_frame_bytes, cudaMemcpyDeviceToHost, vae_stream);
                 cudaStreamSynchronize(vae_stream);
-                std::memcpy(out_rgb.data() + static_cast<size_t>(cursor) * out_frame_bytes, h_pinned_out, static_cast<size_t>(got_f) * out_frame_bytes);
+                copy_clamped(cursor, got_f);
                 auto t3 = std::chrono::steady_clock::now();
 
                 stats.push_back({cid, got_f,
@@ -420,7 +474,7 @@ int main(int argc, char** argv) {
                 cudaEventCreateWithFlags(&ev_dec[s], cudaEventDisableTiming);
             }
 
-            encode_chunk_cond(0, d_cond_lat[0], vae_stream);
+            encode_chunk_cond(src_base, 0, d_cond_lat[0], vae_stream);
             cudaEventRecord(ev_enc[0], vae_stream);
 
             int prev_cid = -1, prev_cursor = 0, prev_got = 0, cursor = 0;
@@ -433,7 +487,7 @@ int main(int argc, char** argv) {
 
                 // 1. Queue next chunk's VAE encode on vae_stream before DiT
                 if (cid + 1 < n_chunks) {
-                    encode_chunk_cond(cid + 1, d_cond_lat[nxt], vae_stream);
+                    encode_chunk_cond(src_base, cid + 1, d_cond_lat[nxt], vae_stream);
                     cudaEventRecord(ev_enc[nxt], vae_stream);
                 }
 
@@ -445,8 +499,7 @@ int main(int argc, char** argv) {
                 // 3. Drain previous chunk's decoded frames
                 if (prev_cid >= 0) {
                     cudaEventSynchronize(ev_dec[prev_cid & 1]);
-                    std::memcpy(out_rgb.data() + static_cast<size_t>(prev_cursor) * out_frame_bytes,
-                                h_pinned_out, static_cast<size_t>(prev_got) * out_frame_bytes);
+                    copy_clamped(prev_cursor, prev_got);
                     auto now = std::chrono::steady_clock::now();
                     double dt = std::chrono::duration<double, std::milli>(now - t_prev).count();
                     t_prev = now;
@@ -471,8 +524,7 @@ int main(int argc, char** argv) {
             }
             if (prev_cid >= 0) {
                 cudaEventSynchronize(ev_dec[prev_cid & 1]);
-                std::memcpy(out_rgb.data() + static_cast<size_t>(prev_cursor) * out_frame_bytes,
-                            h_pinned_out, static_cast<size_t>(prev_got) * out_frame_bytes);
+                copy_clamped(prev_cursor, prev_got);
                 auto now = std::chrono::steady_clock::now();
                 stats.push_back({prev_cid, prev_got, 0, 0, 0, std::chrono::duration<double, std::milli>(now - t_prev).count()});
             }
@@ -489,14 +541,42 @@ int main(int argc, char** argv) {
     std::vector<ChunkStat> stats;
     double dummy_s = 0.0;
     auto tw0 = std::chrono::steady_clock::now();
-    for (int w = 0; w < warmup_runs; ++w) {
-        run_stream(std::min(total_chunks, 7), stats, dummy_s);
+    if (!active_segs.empty()) {
+        for (int w = 0; w < warmup_runs; ++w) {
+            std::vector<uint8_t> warm_dst(static_cast<size_t>(out_pix_total) * out_frame_bytes);
+            run_stream(vid_rgb.data(), warm_dst.data(), out_pix_total, std::min(total_chunks, 7), stats, dummy_s);
+        }
     }
     const double warmup_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - tw0).count();
     std::printf("[WARMUP] %.2fs\n", warmup_s);
 
     double total_s = 0.0;
-    run_stream(total_chunks, stats, total_s);
+    stats.clear();
+    if (!use_segments) {
+        run_stream(vid_rgb.data(), out_rgb.data(), out_pix_total, total_chunks, stats, total_s);
+    } else {
+        for (const auto& seg : active_segs) {
+            const int s = seg.first, e = seg.second;
+            const int L = e - s + 1;
+            const int L_pad = std::max(5, L + ((4 - ((L - 1) % 4)) % 4));
+            const int seg_chunks = (L_pad - 1) / 4;
+            std::vector<uint8_t> seg_in(static_cast<size_t>(L_pad) * frame_bytes);
+            std::memcpy(seg_in.data(), vid_rgb.data() + static_cast<size_t>(s) * frame_bytes, static_cast<size_t>(L) * frame_bytes);
+            for (int pf = L; pf < L_pad; ++pf) {
+                std::memcpy(seg_in.data() + static_cast<size_t>(pf) * frame_bytes,
+                            vid_rgb.data() + static_cast<size_t>(e) * frame_bytes, frame_bytes);
+            }
+            const bool seg_reg = (cudaHostRegister(seg_in.data(), seg_in.size(), cudaHostRegisterReadOnly) == cudaSuccess);
+            std::vector<ChunkStat> seg_stats;
+            double seg_s = 0.0;
+            run_stream(seg_in.data(), out_rgb.data() + static_cast<size_t>(s) * out_frame_bytes, L, seg_chunks, seg_stats, seg_s);
+            if (seg_reg) cudaHostUnregister(seg_in.data());
+            total_s += seg_s;
+            stats.insert(stats.end(), seg_stats.begin(), seg_stats.end());
+            std::printf("[GATE] active segment [%d..%d] (%d frames -> %d chunks) in %.3fs (empty frames passed through)\n",
+                        s, e, L, seg_chunks, seg_s);
+        }
+    }
 
     cudaMemGetInfo(&free_b, &total_b);
     const double vram_gib = (total_b - free_b) / (1024.0 * 1024.0 * 1024.0);
@@ -545,6 +625,9 @@ int main(int argc, char** argv) {
     std::printf("  \"e2e_fps\": %.2f,\n", e2e_fps);
     std::printf("  \"steady_fps\": %.2f,\n", steady_fps);
     std::printf("  \"mean_steady_ms\": %.1f,\n", mean_steady_ms);
+    if (use_segments) {
+        std::printf("  \"active_segments\": \"%s\",\n", active_segments_arg.c_str());
+    }
     std::printf("  \"vram_used_gib\": %.2f\n", vram_gib);
     std::printf("}\n");
 
