@@ -2,7 +2,7 @@
 
 # LocAvatar
 
-**Real-Time Local Interactive AI Avatars Powered by Vidu S3 & SenseNova-Realita (H3)**
+**Local video generation · S3 and H3 voice avatars, WearAct virtual try-on and Loxi-Edit character swap**
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
@@ -15,17 +15,10 @@
 
 </div>
 
-<!-- GITHUB_INLINE_VIDEO: Drag char01_realita_h3_en_480x2_ui.mp4 into GitHub editor and paste the user-attachments URL here for native inline playback -->
 <p align="center">
-  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4">
-    <img src="docs/images/char01-ui-en.jpg" alt="Play the SenseNova-Realita H3 Full Web UI Demo (EN, 480x2)" width="880" />
-  </a>
-</p>
-
-<p align="center">
-  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4"><strong>▶ Watch Live Web UI Dialogue Demo (480×2 → 960×1280, 36 s)</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://files.locraft.app/locavatar/demo-en.mp4"><strong>▶ Watch Vidu S3 Portrait Demo (26 s)</strong></a>
+  <a href="docs/videos/overview-en.mp4"><img src="docs/images/overview-en.gif" width="496" alt="S3 · H3 · WearAct · Loxi-Edit" /></a>
+  <br />
+  <a href="docs/videos/overview-en.mp4"><strong>▶ Watch all four models with sound · 15 s</strong></a>
 </p>
 
 ---
@@ -41,6 +34,13 @@
 - **Real-Time Virtual Try-On (`WearAct-480p`)**: Pure C++20/CUDA 12.8 native engine (zero Python, zero LibTorch) running **35.4–36.5 fps** steady (`33.76 fps` e2e) at `480×832` in **10.69 GiB VRAM** on a single RTX 5090 — built directly into the LocAvatar Web Demo (`Live Try-On · WearAct`).
 
 ---
+
+## Voice avatars
+
+| Model | Showcase |
+| --- | --- |
+| Vidu S3 Avatar Mini | [▶ Portrait reel · 26 s](https://files.locraft.app/locavatar/demo-en.mp4) |
+| SenseNova-Realita H3 | [▶ Web dialogue · 36 s](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_en_480x2_ui.mp4) |
 
 ## Three-Engine Side-by-Side Comparison (RTX 5090 & RTX 4090)
 
@@ -105,6 +105,51 @@ All 6 official WearAct cases (bundled `dance_01`/`dance_02` + `WearAct-Bench` di
 | `long_video_000015` (Sequin Mini Dress) | WearAct-Bench · Full Outfit | 125 | 8.59 / 7.96 fps (`15.70 s`) | **35.41 / 33.66 fps** (`3.71 s`) | **4.12×** | `28.4 GiB` → **`10.69 GiB`** |
 
 - **Engine Stack**: Fused QKV FP8 E4M3 cuBLASLt GEMM + FlashAttention-2 (`hdim=128`) + cuDNN 9 64-ch LightVAE (`31.6 ms / 8f`, **15.3×** faster decode) + 2-Stream Async Overlap (`2.16 s` warmup, `0` Python / LibTorch runtime overhead).
+
+---
+
+## Video character swap · Loxi-Edit
+
+Choose a driving clip and a target portrait. Each reel shows both inputs beside the generated video, with timings and GPU memory for each case.
+
+| Showcase · RTX 5090 | Cases | Steady FPS | E2E FPS | VRAM |
+| --- | ---: | ---: | ---: | ---: |
+| [▶ Genjutsu · Sports, dance and more](docs/videos/loxi-genjutsu-en.mp4) | 14 | 20.83 | 20.33 | 12.18 GiB |
+| [▶ Loxi-Edit · Official examples](docs/videos/loxi-compare-en.mp4) | 8 | 20.20 | 19.10 | 11.79–11.80 GiB |
+
+Both reels use native 480×832 or 832×480 C++/CUDA FP8 with a 24-channel LightVAE encoder and decoder. FPS values are arithmetic means across cases. VRAM is the reported range. The Genjutsu run includes person detection to pass empty frames through.
+
+[![Swap preview](docs/images/loxi-genjutsu-en.jpg)](docs/videos/loxi-genjutsu-en.mp4)
+
+[**Case metrics and playback notes**](docs/LOXI_RESULTS.md) · [**RTX 4090 setup**](docs/RTX4090_SYNC_AND_BENCHMARK.md#loxi-edit)
+
+### Run a swap · CLI & Web Demo
+
+Follow the [weight export guide](engines/nvidia/loxi-edit/README.md) to prepare both FP8 stages and both VAE files. Use CUDA 12.8, cuDNN 9 and FFmpeg. Set `arch=89` for RTX 4090.
+
+```bash
+arch=120
+export LOXI_FP8_DIR="$PWD/models/Loxi-Edit-FP8"
+cmake -S engines/nvidia/loxi-edit/native -B build-loxi-sm$arch -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=$arch
+cmake --build build-loxi-sm$arch --target loxi_native -j4
+export LOXI_NATIVE_BIN="$PWD/build-loxi-sm$arch/bin/loxi_native"
+
+"$LOXI_NATIVE_BIN" --high "$LOXI_FP8_DIR/loxi_high_fp8_e4m3.safetensors" \
+  --low "$LOXI_FP8_DIR/loxi_low_fp8_e4m3.safetensors" \
+  --vae "$LOXI_FP8_DIR/lightvaew2_1_bf16.safetensors" \
+  --input-video driving.mp4 --ref-image target.png --width 480 --height 832 \
+  --max-frames 125 --out-mp4 swapped.mp4
+```
+
+For the web interface, use Node.js 22+ and a Python environment with aiohttp. The optional person gate uses NumPy, PyTorch and torchvision.
+
+```bash
+(cd apps/web && npm ci && npm run build)
+LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.0.1 --port 8894
+```
+
+Open [Live Swap · Loxi-Edit](http://127.0.0.1:8894/?mode=swap), upload both files, choose a resolution and run. Use the CLI above for the exact Light 24-ch configuration. The default web preset renders at 384×672 and upscales to 480×832 with CAS.
 
 ---
 
@@ -323,7 +368,7 @@ See [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) for FP8
 
 | Platform | Backend | Status |
 | --- | --- | --- |
-| **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3 + WearAct-480p, CLI, Web Demo & Multi-GPU) |
+| **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit, CLI, Web Demo & Multi-GPU) |
 | **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
@@ -347,6 +392,7 @@ LocAvatar builds on and draws inspiration from the following open-source models,
 | **Video Avatar Models** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3) ([HF](https://huggingface.co/GensPI/Vidu-S3)) | 2-stage Avatar Mini backbone + Refiner + LightVAE (`locraftapp/vidu-s3-avatar-mini-int4`) |
 | | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita) ([HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)) | 4-step causal streaming H3 avatar DiT (`locraftapp/h3-realtime`) |
 | | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) & [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | Base H3 architecture, 36L Video/Audio VAEs, and 2-step DWD adapter |
+| **Character swap** | [Loxi-Edit](https://github.com/Soul-AILab/Loxi-Edit) · [HF](https://huggingface.co/Soul-AILab/Loxi-Edit) · [LightVAE](https://huggingface.co/lightx2v/Autoencoders) | Dual-stage FP8 video editing and 24-channel VAE |
 | **Virtual Try-On** | [WearAct-480p](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct) ([HF](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p)) | 5B causal TokenCat streaming video try-on DiT (`locraftapp/wearact-480p-fp8`, pure C++/CUDA FP8 + 64-ch LightVAE) |
 | **Fast Video VAEs** | [Sol-H3-VAE (24L)](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 24-layer non-causal shifted-window H3 video decoder (`--vae sol24`) |
 | | [FastH3 (8L)](https://huggingface.co/locraftapp/h3-realtime) & [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) | 8-layer streaming H3 decoder (`--vae fast8`) and Vidu S3 image encoder |

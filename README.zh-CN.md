@@ -2,7 +2,7 @@
 
 # LocAvatar
 
-**基于 Vidu S3 与 SenseNova-Realita（H3）的本地实时交互数字人引擎**
+**本地视频生成 · S3 与 H3 语音数字人、WearAct 虚拟换衣、Loxi-Edit 角色替换**
 
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
@@ -15,17 +15,10 @@
 
 </div>
 
-<!-- GITHUB_INLINE_VIDEO: 将 char01_realita_h3_zh_480x2_ui.mp4 拖入 GitHub 网页编辑框并替换下方链接即可直接内嵌播放 -->
 <p align="center">
-  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_zh_480x2_ui.mp4">
-    <img src="docs/images/char01-ui-zh.jpg" alt="播放 SenseNova-Realita H3 完整界面中文演示（480×2）" width="880" />
-  </a>
-</p>
-
-<p align="center">
-  <a href="https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_zh_480x2_ui.mp4"><strong>▶ 播放实时语音数字人完整界面演示（480×2 → 960×1280，30 秒）</strong></a>
-  &nbsp;·&nbsp;
-  <a href="https://files.locraft.app/locavatar/demo-zh.mp4"><strong>▶ 播放 Vidu S3 真人形象演示（22 秒）</strong></a>
+  <a href="docs/videos/overview-zh.mp4"><img src="docs/images/overview-zh.gif" width="496" alt="S3 · H3 · WearAct · Loxi-Edit" /></a>
+  <br />
+  <a href="docs/videos/overview-zh.mp4"><strong>▶ 播放四模型同屏有声合集 · 15 秒</strong></a>
 </p>
 
 ---
@@ -41,6 +34,13 @@
 - **实时视频换衣（`WearAct-480p`）**：全新纯 C++20/CUDA 12.8 原生引擎（零 Python、零 LibTorch），单卡 RTX 5090 `480×832` 稳态达 **35.4–36.5 fps**（端到端 `33.76 fps`）、显存仅 **10.69 GiB**，并已无缝集成至 Web Demo（`实时换衣 · WearAct` 模式）。
 
 ---
+
+## 实时语音数字人
+
+| 模型 | 演示视频 |
+| --- | --- |
+| Vidu S3 Avatar Mini | [▶ 真人形象合集 · 22 秒](https://files.locraft.app/locavatar/demo-zh.mp4) |
+| SenseNova-Realita H3 | [▶ 网页对话演示 · 30 秒](https://huggingface.co/locraftapp/h3-realtime/resolve/main/demos/char01_realita_h3_zh_480x2_ui.mp4) |
 
 ## 三引擎同屏对比（RTX 5090 & RTX 4090）
 
@@ -105,6 +105,51 @@ LocAvatar 现已新增**纯 C++20/CUDA 12.8 原生流式视频换衣引擎（`we
 | `long_video_000015`（橙红亮片连衣裙） | WearAct-Bench · 全身换装 | 125 | 8.59 / 7.96 fps（`15.70 s`） | **35.41 / 33.66 fps**（`3.71 s`） | **4.12×** | `28.4 GiB` → **`10.69 GiB`** |
 
 - **核心技术栈**：融合 QKV 的 FP8 E4M3 cuBLASLt GEMM + FlashAttention-2（`hdim=128`）+ cuDNN 9 64 通道 LightVAE（`31.6 ms / 8f`，解码提速 **15.3×**）+ 双流异步流水线（预热仅 `2.16 s`，运行期零 Python / LibTorch 依赖）。
+
+---
+
+## 实时视频换人 · Loxi-Edit
+
+用一段驱动视频和一张目标人物参考图即可换人。合集同屏展示原视频、参考图和生成结果，并逐例标注速度与显存。
+
+| 合集 · RTX 5090 | 案例数 | 稳态 FPS | E2E FPS | 显存 |
+| --- | ---: | ---: | ---: | ---: |
+| [▶ Genjutsu · 运动、舞蹈等七类场景](docs/videos/loxi-genjutsu-zh.mp4) | 14 | 20.83 | 20.33 | 12.18 GiB |
+| [▶ Loxi-Edit · 官方案例](docs/videos/loxi-compare-zh.mp4) | 8 | 20.20 | 19.10 | 11.79–11.80 GiB |
+
+两组合集均采用 C++/CUDA FP8 原生 480×832 或 832×480，LightVAE 编码器和解码器均为 24 通道。FPS 按案例取算术平均，显存为报告记录范围。Genjutsu 组启用了空镜门控，无人片段直接透传。
+
+[![换人预览](docs/images/loxi-genjutsu-zh.jpg)](docs/videos/loxi-genjutsu-zh.mp4)
+
+[**逐例性能与剪辑说明**](docs/LOXI_RESULTS.md) · [**RTX 4090 同步与复现**](docs/RTX4090_SYNC_AND_BENCHMARK.md#loxi-edit)
+
+### 运行换人 · CLI & Web Demo
+
+按[权重导出指南](engines/nvidia/loxi-edit/README.md)准备双阶段 FP8 权重及两份 VAE 文件。需要 CUDA 12.8、cuDNN 9 和 FFmpeg。RTX 4090 请改为 `arch=89`。
+
+```bash
+arch=120
+export LOXI_FP8_DIR="$PWD/models/Loxi-Edit-FP8"
+cmake -S engines/nvidia/loxi-edit/native -B build-loxi-sm$arch -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=$arch
+cmake --build build-loxi-sm$arch --target loxi_native -j4
+export LOXI_NATIVE_BIN="$PWD/build-loxi-sm$arch/bin/loxi_native"
+
+"$LOXI_NATIVE_BIN" --high "$LOXI_FP8_DIR/loxi_high_fp8_e4m3.safetensors" \
+  --low "$LOXI_FP8_DIR/loxi_low_fp8_e4m3.safetensors" \
+  --vae "$LOXI_FP8_DIR/lightvaew2_1_bf16.safetensors" \
+  --input-video driving.mp4 --ref-image target.png --width 480 --height 832 \
+  --max-frames 125 --out-mp4 swapped.mp4
+```
+
+网页端使用 Node.js 22+ 和安装了 aiohttp 的 Python 环境。可选的空镜检测还需要 NumPy、PyTorch 和 torchvision。
+
+```bash
+(cd apps/web && npm ci && npm run build)
+LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.0.1 --port 8894
+```
+
+打开[实时换人 · Loxi-Edit](http://127.0.0.1:8894/?mode=swap)，上传驱动视频和参考图，选择分辨率并运行。上面的 CLI 使用合集同款 Light 24 通道配置。网页默认档以 384×672 推理，再通过 CAS 放大到 480×832。
 
 ---
 
@@ -323,7 +368,7 @@ PORT=8894 apps/web/run-wearact-demo.sh
 
 | 平台 | 推理后端 | 当前状态 |
 | --- | --- | --- |
-| **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3 + WearAct-480p，CLI、Web Demo 与多卡） |
+| **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit，CLI、Web Demo 与多卡） |
 | **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
@@ -347,6 +392,7 @@ LocAvatar 基于并借鉴了以下优秀的开源模型、推理引擎与量化�
 | **视频数字人底模** | [Vidu S3](https://github.com/shengshu-ai/Vidu-S3)（[HF](https://huggingface.co/GensPI/Vidu-S3)） | 两阶段 Avatar Mini Backbone + Refiner + LightVAE（`locraftapp/vidu-s3-avatar-mini-int4`） |
 | | [SenseNova-Realita V1.0](https://github.com/OpenSenseNova/SenseNova-Realita)（[HF](https://huggingface.co/sensenova/SenseNova-Realita-V1.0)） | 4 步因果流式 H3 实时数字人 DiT（`locraftapp/h3-realtime`） |
 | | [MiniMax-H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 与 [Pi-H3 1.5](https://huggingface.co/Lakonik/pi-H3) | H3 基础架构、36L 视频/音频 VAE 及 2 步 DWD 加速适配器 |
+| **视频换人** | [Loxi-Edit](https://github.com/Soul-AILab/Loxi-Edit) · [HF](https://huggingface.co/Soul-AILab/Loxi-Edit) · [LightVAE](https://huggingface.co/lightx2v/Autoencoders) | 双阶段 FP8 视频编辑与 24 通道 VAE |
 | **实时视频换衣** | [WearAct-480p](https://github.com/TaobaoTmall-AlgorithmProducts/WearAct)（[HF](https://huggingface.co/TaobaoTmall-AlgorithmProducts/WearAct-480p)） | 5B 因果 TokenCat 流式视频换衣 DiT（`locraftapp/wearact-480p-fp8`，纯 C++/CUDA FP8 + 64 通道 LightVAE） |
 | **高速视频 VAE** | [Sol-H3-VAE（24L）](https://huggingface.co/Efficient-Large-Model/Sol-H3-VAE) | 24 层非因果移位窗口 H3 视频解码器（`--vae sol24`） |
 | | [FastH3（8L）](https://huggingface.co/locraftapp/h3-realtime) 与 [Wan2.2 VAE](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B) | 8 层流式 H3 解码器（`--vae fast8`）与 Vidu S3 图像编码器 |
