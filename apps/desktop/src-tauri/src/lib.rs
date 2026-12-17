@@ -395,9 +395,36 @@ fn models_manifest(app: tauri::AppHandle) -> Result<models::Manifest, String> {
 }
 
 #[tauri::command]
+/// Resolves the video engine binary: a bundled sidecar first, then the build
+/// tree used during development.
+fn engine_binary_path(app: &tauri::AppHandle) -> Option<PathBuf> {
+    if let Ok(dir) = app.path().resource_dir() {
+        for name in ["vidu_generate.exe", "vidu_generate"] {
+            let candidate = dir.join("engine").join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    let root = find_project_root();
+    for relative in [
+        "build/vidu_generate.exe",
+        "build/vidu_generate",
+        "build-sm75/vidu_generate",
+    ] {
+        let candidate = root.join(relative);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn models_status(app: tauri::AppHandle) -> Result<models::StatusReport, String> {
     let manifest = load_manifest(&app)?;
-    Ok(models::status(&manifest, &models_root(&app)?))
+    let mut report = models::status(&manifest, &models_root(&app)?);
+    report.engine_available = engine_binary_path(&app).is_some();
+    Ok(report)
 }
 
 #[tauri::command]

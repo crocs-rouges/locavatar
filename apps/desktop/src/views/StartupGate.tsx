@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Download, Loader2, X } from "lucide-react";
 import { Locale } from "../lib/i18n";
 import {
+  cancelModelDownload,
   getModelStatus,
   getPlatformInfo,
   isTauriEnv,
@@ -78,7 +79,16 @@ export function StartupGate({
     };
   }, [refresh]);
 
-  const missing = (status?.components ?? []).filter((c) => c.required && !c.ready);
+  // Without a video engine the video weights cannot be used, so they must not
+  // block the first run or be pulled over the network.
+  const engineReady = status?.engine_available ?? false;
+  const blockedByEngine = (id: string) => id === "core_video" && !engineReady;
+  const missing = (status?.components ?? []).filter(
+    (c) => c.required && !c.ready && !blockedByEngine(c.id),
+  );
+  const engineBlocked = (status?.components ?? []).filter(
+    (c) => c.required && !c.ready && blockedByEngine(c.id),
+  );
   const missingBytes = missing.reduce((sum, c) => sum + c.size_bytes, 0);
   const percent =
     progress && progress.total_bytes > 0
@@ -98,7 +108,9 @@ export function StartupGate({
     setBusy(true);
     try {
       await startModelDownload(
-        status.components.filter((c) => c.required).map((c) => c.id),
+        status.components
+          .filter((c) => c.required && !blockedByEngine(c.id))
+          .map((c) => c.id),
       );
     } catch (e) {
       setBusy(false);
@@ -106,7 +118,8 @@ export function StartupGate({
     }
   };
 
-  if (shouldPassThrough(skipped, loading, status)) return <>{children}</>;
+  if (shouldPassThrough(skipped, loading, status, missing.length === 0))
+    return <>{children}</>;
 
   return (
     <div className="startup-gate">
@@ -207,6 +220,14 @@ export function StartupGate({
           </div>
         ) : null}
 
+        {engineBlocked.length > 0 ? (
+          <div className="startup-file">
+            {zh
+              ? `视频组件 ${gb(engineBlocked.reduce((s, c) => s + c.size_bytes, 0))} 需要先装推理引擎，暂不下载`
+              : `Video weights (${gb(engineBlocked.reduce((s, c) => s + c.size_bytes, 0))}) need the inference engine; not downloaded yet`}
+          </div>
+        ) : null}
+
         {error ? <div className="startup-error">{error}</div> : null}
 
         <div className="startup-actions">
@@ -217,6 +238,17 @@ export function StartupGate({
           >
             {zh ? "稍后" : "Later"}
           </button>
+          {busy ? (
+            <button
+              type="button"
+              className="lc-btn-secondary"
+              onClick={() => {
+                void cancelModelDownload();
+              }}
+            >
+              {zh ? "取消" : "Cancel"}
+            </button>
+          ) : null}
           <button
             type="button"
             className="lc-btn-secondary"
@@ -263,6 +295,9 @@ function shouldPassThrough(
   skipped: boolean,
   loading: boolean,
   status: ModelStatusReport | null,
+  provisioned: boolean,
 ): boolean {
-  return skipped || loading || status === null || status.ready;
+  // `status.ready` still counts engine-only components; provisioned is what the
+  // gate needs: every required component that this machine can actually use.
+  return skipped || loading || status === null || provisioned;
 }

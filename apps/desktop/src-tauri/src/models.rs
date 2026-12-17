@@ -95,6 +95,9 @@ pub struct StatusReport {
     pub present_bytes: u64,
     /// True when every `required` component is complete.
     pub ready: bool,
+    /// Whether a video engine binary is present. Without it the video weights
+    /// are unusable, so the UI must not treat them as a blocking download.
+    pub engine_available: bool,
     pub components: Vec<ComponentStatus>,
 }
 
@@ -141,6 +144,7 @@ pub fn status(manifest: &Manifest, root: &Path) -> StatusReport {
         total_bytes: manifest.total_bytes,
         present_bytes: present_total,
         ready,
+        engine_available: false,
         components,
     }
 }

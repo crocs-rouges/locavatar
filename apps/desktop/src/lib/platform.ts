@@ -308,6 +308,7 @@ export interface ModelStatusReport {
   total_bytes: number;
   present_bytes: number;
   ready: boolean;
+  engine_available: boolean;
   components: ModelComponentStatus[];
 }
 
