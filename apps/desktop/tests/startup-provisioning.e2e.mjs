@@ -28,6 +28,11 @@ function installTauriFixture() {
   };
   if (q.has('customRoot')) localStorage.setItem('locavatar.modelRoot', 'D:/existing-models');
   else localStorage.removeItem('locavatar.modelRoot');
+  if (q.has('nativeVoice')) localStorage.setItem('locavatar.voice','Yuewen');
+  const voices = q.has('nativeVoice') ? [
+    {id:'Junhao',label:'CN 默认男声',group:'Chinese Male',gender:'male',language:'zh'},
+    {id:'Yuewen',label:'CN 机车',group:'Chinese Female',gender:'female',language:'zh'},
+  ] : [];
   if (q.has('customWork')) localStorage.setItem('locavatar.launcher', JSON.stringify({workDir:'D:/isolated-work'}));
   const listeners = new Map(), callbacks = new Map();
   let next = 0;
@@ -73,7 +78,8 @@ function installTauriFixture() {
           return {running:true,endpoint:location.origin,pid:0};
         case 'get_default_poster': return [];
         case 'inspect_models_grouped': return [];
-        case 'moss_list_voices': return {ready:false,voices:[],default_voice:''};
+        case 'moss_list_voices': return voices.length
+          ? {ready:true,voices,default_voice:'Junhao'} : {ready:false,voices:[],default_voice:''};
         case 'get_backend_state': return {running:false,endpoint:location.origin};
         default: return null;
       }
@@ -83,8 +89,21 @@ function installTauriFixture() {
   // live installed app on port 18894, even though the production UI references it.
   Object.defineProperty(navigator, 'mediaDevices', {value: {getUserMedia: async () => {
     x.micRequests++;
+    if (q.has('micReady')) {
+      const track = {readyState:'live',stop(){},addEventListener(){}};
+      return {getTracks:()=>[track], getAudioTracks:()=>[track]};
+    }
     throw new DOMException('Microphone unavailable', 'NotFoundError');
   }}});
+  if (q.has('micReady')) window.AudioContext = class {
+    currentTime = 0;
+    sampleRate = 48000;
+    state = 'running';
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    createMediaStreamSource() { return {connect(){},disconnect(){}}; }
+    createScriptProcessor() { return {connect(){},disconnect(){},onaudioprocess:null}; }
+  };
   window.WebSocket = class {
     static OPEN = 1;
     constructor() {
@@ -98,6 +117,11 @@ function installTauriFixture() {
   window.fetch = (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.url, location.href);
     if (x.starts && q.has('respond')) {
+      if (q.has('micReady') && url.pathname.endsWith('/voice')) {
+        const voice = JSON.parse(init.body).voice;
+        (x.voiceChanges ??= []).push(voice);
+        return new Promise(resolve => { (x.finishVoice ??= {})[voice] = () => resolve(Response.json({voice})); });
+      }
       if (url.pathname.endsWith('/portrait')) {
         x.size = init.body.get('size');
         x.fit = init.body.get('fit');
@@ -111,7 +135,7 @@ function installTauriFixture() {
         }
         const scale = x.size.endsWith('x2') ? 2 : 1;
         return Promise.resolve(Response.json({
-          phase:'ready',busy:false,size:x.size,sizes:x.sizes,fit:x.fit,voices:[],voice:'',
+          phase:'ready',busy:false,size:x.size,sizes:x.sizes,fit:x.fit,voices,voice:voices.length?'Junhao':'',
           avatar_width:288,avatar_height:512,output_width:288*scale,output_height:512*scale
         }));
       }
@@ -233,7 +257,7 @@ test('desktop provisioning, retry, portrait drafts, explicit SR and text without
     await value('document.querySelector("[aria-label=输入方式] button:last-child").click()');
     await until(() => value('fixture.micRequests===1 && document.querySelector("form input") !== null'), 'no microphone returns to text');
 
-    await cdp('Page.navigate',{url:origin+'/?present=1&respond&nano&customWork'});
+    await cdp('Page.navigate',{url:origin+'/?present=1&respond&nano&customWork&nativeVoice'});
     await until(() => value('location.search.includes("nano") && document.querySelector("[data-upscale]")?.disabled===false'), 'optional SR available');
     assert.equal(await value('fixture.workDir'), 'D:/isolated-work', 'start engine in the chosen work directory');
     assert.deepEqual(await value('Array.from(document.querySelector("[data-native-size]").options,o=>o.value)'), ['288','384','512']);
@@ -269,8 +293,29 @@ test('desktop provisioning, retry, portrait drafts, explicit SR and text without
     await cdp('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
     await until(() => value('fixture.messages.some(m=>m.type==="text" && m.text==="你好")'), 'keyboard submission');
     assert.equal(await value('fixture.micRequests'),0,'text must not acquire microphone');
+    assert.equal(await value('fixture.messages.find(m=>m.type==="start" && m.mode==="text")?.voice'),
+      'Yuewen','saved UI voice must be part of the native text start even when the engine starts with Junhao');
     assert.equal(await value('document.querySelector("[data-apply-portrait]").disabled'),true,'do not interrupt active session');
     assert.equal(await value('fixture.starts'),1);
+    await cdp('Page.navigate',{url:origin+'/?present=1&respond&nativeVoice&micReady'});
+    await until(() => value('location.search.includes("micReady") && document.querySelector("[aria-label=输入方式] button:last-child")?.disabled===false'), 'simulated mic ready');
+    await value('document.querySelector("[aria-label=输入方式] button:last-child").click()');
+    await until(() => value('fixture.messages.some(m=>m.type==="start" && m.mode==="voice")'), 'native voice mode sends configuration');
+    assert.equal(await value('fixture.messages.find(m=>m.type==="start" && m.mode==="voice")?.voice'),'Yuewen');
+    assert.equal(await value('fixture.micRequests'),1);
+    await value('document.querySelector("[aria-label=设置]").click()');
+    await until(() => value('[...document.querySelectorAll(".settings-tab-btn")].some(b=>b.textContent.trim().startsWith("音色库"))'), 'voice library tab present');
+    await value('[...document.querySelectorAll(".settings-tab-btn")].find(b=>b.textContent.trim().startsWith("音色库")).click()');
+    for (const id of ['Junhao','Yuewen']) {
+      await until(() => value('[...document.querySelectorAll(".cards-grid .lc-card")].find(c=>c.innerText.includes("ID: '+id+'"))?.querySelector("button")?.disabled===false'), 'voice library permits change');
+      await value('[...document.querySelectorAll(".cards-grid .lc-card")].find(c=>c.innerText.includes("ID: '+id+'")).querySelector("button").click()');
+      await until(() => value('fixture.messages.some(m=>m.type==="voice" && m.voice==="'+id+'")'), 'native voice updates without waiting for legacy HTTP');
+    }
+    await value('fixture.finishVoice.Yuewen(); fixture.finishVoice.Junhao()');
+    await sleep(200);
+    assert.deepEqual(await value('fixture.messages.filter(m=>m.type==="voice").map(m=>m.voice)'),['Junhao','Yuewen']);
+    assert.equal(await value('localStorage.getItem("locavatar.voice")'),'Yuewen','late legacy response cannot restore stale voice choice');
+
     await cdp('Page.navigate',{url:origin+'/?present=1&engine=0'});
     await until(() => value('window.fixture?.engine === false && window.fixture.starts === 1'), 'speech starts without a video engine or video model');
     assert.equal(await value('document.querySelector(".startup-gate") === null'),true,'missing unusable video weights must not block speech');

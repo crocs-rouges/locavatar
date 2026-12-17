@@ -113,6 +113,7 @@ export function LiveWorkspace({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const configuredVoiceRef = useRef("");
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micProcRef = useRef<ScriptProcessorNode | null>(null);
   const nextAudioTimeRef = useRef<number>(0);
@@ -214,6 +215,15 @@ export function LiveWorkspace({
       setApplyingPortrait(false);
     }
   }
+
+  // Settings can change a voice even while a call owns the socket.
+  // Don't restart audio capture or rely on the ordering of legacy HTTP replies.
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || configuredVoiceRef.current === activeVoice) return;
+    ws.send(JSON.stringify({ type: "voice", voice: activeVoice || undefined }));
+    configuredVoiceRef.current = activeVoice;
+  }, [activeVoice, callState]);
 
   async function handleVoiceSelect(nextVoice: string) {
     try {
@@ -401,10 +411,14 @@ export function LiveWorkspace({
     const activeLlm = llmModels.find((m) => m.id === selectedLlmId);
     ws.send(JSON.stringify({
       type: "start", mode, language: inferredLanguage,
+      // Bind the selection to the connection; the backend's default can
+      // differ after startup and the user needn't reselect a saved voice.
+      voice: activeVoice || undefined,
       llm: activeLlm
         ? { endpoint: activeLlm.endpoint, model: activeLlm.model, api_key: activeLlm.api_key }
         : null,
     }));
+    configuredVoiceRef.current = activeVoice;
     const mic = input.stream;
     if (mode !== "voice" || !mic) return;
     try {
@@ -608,7 +622,7 @@ export function LiveWorkspace({
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         throw new Error(locale === "zh" ? "尚未连接文字服务。" : "Text service is not connected.");
       }
-      ws.send(JSON.stringify({ type: "text", text }));
+      ws.send(JSON.stringify({ type: "text", text, voice: activeVoice || undefined }));
       // Clear only after the server echoes this turn; a dropped connection keeps the draft.
     } catch (error) {
       pendingText.current = null;

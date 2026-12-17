@@ -746,6 +746,9 @@ struct WsControlMsg {
     language: Option<String>,
     llm: Option<DialogueConfig>,
     mode: Option<InputMode>,
+    /// Optional, exact MOSS voice ID requested by this connection.
+    /// Older callers still use the global voice selection.
+    voice: Option<String>,
     /// Payload for `{"type":"text"}` turns.
     text: Option<String>,
 }
@@ -884,7 +887,14 @@ async fn reply_turn(
     input: &str,
     language: &str,
     dialogue: Option<&DialogueConfig>,
+    session_voice: Option<&str>,
 ) {
+    // Snapshot voice identity before any asynchronous response generation.
+    // Preview/other clients must not change a turn's voice behind the UI.
+    let voice = match session_voice {
+        Some(id) => id.to_owned(),
+        None => st.current_voice.read().await.clone(),
+    };
     playing.store(true, Ordering::Relaxed);
     send_event(tx, serde_json::json!({"type": "transcript", "text": input})).await;
     let llm_start = Instant::now();
@@ -903,7 +913,7 @@ async fn reply_turn(
     let llm_ms = llm_start.elapsed().as_millis();
     send_event(tx, serde_json::json!({"type": "reply_text", "text": reply})).await;
 
-    if let Err(error) = render_reply(st.clone(), tx.clone(), reply, llm_ms).await {
+    if let Err(error) = render_reply(st.clone(), tx.clone(), reply, voice, llm_ms).await {
         st.log(format!("Reply media unavailable: {error}")).await;
         send_event(tx, serde_json::json!({"type": "turn_error", "message": error})).await;
     }
@@ -915,9 +925,9 @@ async fn render_reply(
     st: Arc<NativeEngineState>,
     tx: mpsc::Sender<Message>,
     reply: String,
+    voice: String,
     llm_ms: u128,
 ) -> Result<(), String> {
-    let voice = st.current_voice.read().await.clone();
     let media = st.clone();
     let tx_frames = tx.clone();
     let (source, total_frames, render_ms) = tokio::task::spawn_blocking(move || {
@@ -934,7 +944,8 @@ async fn render_reply(
         let tx = tx_frames;
         let speak = |first| {
             let _ = tx.blocking_send(Message::Text(serde_json::json!({
-                "type": "speaking", "llm_ms": llm_ms, "tts_ms": tts_ms, "vidu_first_ms": first
+                "type": "speaking", "llm_ms": llm_ms, "tts_ms": tts_ms, "vidu_first_ms": first,
+                "voice": voice
             }).to_string()));
         };
 
@@ -1062,7 +1073,12 @@ mod tests {
         let legacy: WsControlMsg = serde_json::from_str(r#"{"type":"start"}"#).unwrap();
         let text: WsControlMsg = serde_json::from_str(r#"{"type":"start","mode":"text"}"#).unwrap();
         assert!(legacy.mode.is_none());
+        assert!(legacy.voice.is_none());
         assert!(text.mode == Some(InputMode::Text));
+        let both: WsControlMsg = serde_json::from_str(
+            r#"{"type":"start","mode":"voice","voice":"Yuewen","llm":null}"#).unwrap();
+        assert!(both.mode == Some(InputMode::Voice));
+        assert_eq!(both.voice.as_deref(), Some("Yuewen"));
     }
 }
 
@@ -1083,6 +1099,7 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
     let mut mode: Option<InputMode> = None;
     let mut language = "zh".to_string();
     let mut llm_cfg: Option<DialogueConfig> = None;
+    let mut session_voice: Option<String> = None;
 
     let mut vad_buf: Vec<i16> = Vec::new();
     let mut speech_buf: Vec<i16> = Vec::new();
@@ -1166,6 +1183,7 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                             language = l;
                         }
                         llm_cfg = ctrl.llm;
+                        session_voice = ctrl.voice.filter(|id| !id.trim().is_empty());
                         vad_buf.clear();
                         speech_buf.clear();
                         in_speech = false;
@@ -1190,6 +1208,10 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                             "type": "ready", "mode": requested,
                             "voice_unavailable": voice_unavailable,
                         })).await;
+                    } else if ctrl.msg_type == "voice" && mode.is_some() {
+                        // Update this connection, never the global default or a
+                        // reply which has already committed to a voice.
+                        session_voice = ctrl.voice.filter(|id| !id.trim().is_empty());
                     } else if ctrl.msg_type == "text" && mode.is_some() {
                         let input = ctrl.text.as_deref().unwrap_or_default().trim();
                         if input.chars().count() > 2000 {
@@ -1199,7 +1221,9 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                             send_event(&out_tx, serde_json::json!({"type": "idle"})).await;
                         } else if !input.is_empty() {
                             send_event(&out_tx, serde_json::json!({"type": "endpoint"})).await;
-                            reply_turn(&st, &out_tx, &playing_reply, input, &language, llm_cfg.as_ref()).await;
+                            let voice = ctrl.voice.as_deref().filter(|id| !id.trim().is_empty())
+                                .or(session_voice.as_deref());
+                            reply_turn(&st, &out_tx, &playing_reply, input, &language, llm_cfg.as_ref(), voice).await;
                         }
                     } else if ctrl.msg_type == "stop" {
                         break;
@@ -1254,7 +1278,8 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                         if input.trim().is_empty() {
                             send_event(&out_tx, serde_json::json!({"type": "idle"})).await;
                         } else {
-                            reply_turn(&st, &out_tx, &playing_reply, input.trim(), &language, llm_cfg.as_ref()).await;
+                            reply_turn(&st, &out_tx, &playing_reply, input.trim(), &language, llm_cfg.as_ref(),
+                                session_voice.as_deref()).await;
                         }
                     }
                 }
@@ -1476,6 +1501,127 @@ mod portrait_regressions {
         assert_eq!(post_image(addr, None, "288", "pad").await.status(), StatusCode::OK);
         task.abort();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires cached MOSS ONNX CPU assets; no video worker or microphone"]
+    async fn native_selected_moss_voice_matches_pcm_even_with_different_engine_default() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+        let moss = std::env::var_os("LOCAVATAR_TEST_MOSS_DIR").expect("explicit CPU cache path");
+        let paths = paths("native-moss-voice");
+        let dir = paths.work_dir.clone();
+        let voices = dir.join("isolated-voices");
+        let tts = MossTts::load(std::path::Path::new(&moss), &voices).expect("open CPU voice model");
+        assert_eq!(tts.default_voice, "Junhao");
+        let available = tts.list_voices();
+        assert!(available.iter().any(|v| v.id == "Yuewen" && v.gender.as_deref() == Some("female")));
+        let st = NativeEngineState::new(paths);
+        *st.current_voice.write().await = tts.default_voice.clone();
+        *st.tts.lock().await = Some(tts);
+        *st.output_dims.write().await = (64, 64);
+        *st.phase.write().await = "ready".into();
+        let app = Router::new().route("/ws", get(handle_native_ws)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let response = reqwest::Client::builder().no_proxy().build().unwrap()
+            .get(format!("http://{addr}/ws"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Version", "13").send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let mut session = response.upgrade().await.unwrap();
+
+        for (mode, requested, expected, change_during_reply) in [
+            ("text", Some(Some("Yuewen")), "Yuewen", true),
+            ("text", None, "Junhao", false), // change queued during preceding TTS takes effect now
+            ("voice", Some(Some("Yuewen")), "Yuewen", false),
+            ("text", Some(None), "Junhao", false), // old clients omit the voice
+            ("text", Some(Some("missing-test-voice")), "missing-test-voice", false),
+        ] {
+            async fn text_frame(session: &mut (impl tokio::io::AsyncWrite + Unpin), payload: String) {
+                let mask = [0x77, 0x98, 0x25, 0x64];
+                assert!(payload.len() < 126);
+                let mut bytes = vec![0x81, 0x80 | payload.len() as u8];
+                bytes.extend_from_slice(&mask);
+                bytes.extend(payload.bytes().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+                session.write_all(&bytes).await.unwrap();
+            }
+
+            if let Some(requested) = requested {
+                let config = serde_json::json!({
+                    "type":"start", "mode":mode, "language":"zh", "voice": requested, "llm": null,
+                }).to_string();
+                text_frame(&mut session, config).await;
+            }
+            text_frame(&mut session, serde_json::json!({"type":"text","text":"你好"}).to_string()).await;
+            let (voice, pcm_samples, error, reply) = timeout(Duration::from_secs(40), async {
+                let mut chosen = None;
+                let mut error = None;
+                let mut reply = None;
+                let mut nonzero = 0;
+                let mut done = false;
+                loop {
+                    let kind = session.read_u8().await.unwrap() & 0x0f;
+                    let tag = session.read_u8().await.unwrap() & 0x7f;
+                    let len = match tag {
+                        126 => session.read_u16().await.unwrap() as usize,
+                        127 => session.read_u64().await.unwrap() as usize,
+                        v => v as usize,
+                    };
+                    assert!(len <= 64 * 1024);
+                    let mut bytes = vec![0; len];
+                    session.read_exact(&mut bytes).await.unwrap();
+                    match kind {
+                        1 => {
+                            let event: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                            match event["type"].as_str() {
+                                Some("reply_text") => {
+                                    reply = event["text"].as_str().map(str::to_owned);
+                                    if change_during_reply {
+                                        // Delivered while the first turn already owns its voice.
+                                        text_frame(&mut session,
+                                            serde_json::json!({"type":"voice","voice":"Junhao"}).to_string()
+                                        ).await;
+                                    }
+                                }
+                                Some("speaking") => chosen = event["voice"].as_str().map(str::to_owned),
+                                Some("turn_error") => error = event["message"].as_str().map(str::to_owned),
+                                Some("rendered") => done = true,
+                                Some("idle") if done || error.is_some() => break,
+                                _ => (),
+                            }
+                        }
+                        2 if chosen.is_some() => {
+                            let rgb = u32::from_le_bytes(bytes[9..13].try_into().unwrap()) as usize;
+                            let pcm = u32::from_le_bytes(bytes[13..17].try_into().unwrap()) as usize;
+                            assert_eq!(bytes.len(), 17 + rgb + pcm);
+                            nonzero += bytes[(17 + rgb)..].chunks_exact(2)
+                                .filter(|pair| pair[0] != 0 || pair[1] != 0).count();
+                        }
+                        _ => (),
+                    }
+                }
+                (chosen, nonzero, error, reply)
+            }).await.expect("local CPU response");
+            assert_eq!(reply.as_deref(), Some(crate::local_dialogue::reply("你好", "zh").as_str()));
+            if expected.starts_with("missing") {
+                assert!(voice.is_none() && pcm_samples == 0);
+                assert!(error.unwrap().contains(expected));
+            } else {
+                println!("mode={mode}, session requested={requested:?}, synthesized={voice:?}, nonzero PCM={pcm_samples}");
+                assert!(pcm_samples > 100, "expected real synthesized samples");
+                assert_eq!(voice.as_deref(), Some(expected));
+                assert!(error.is_none());
+            }
+        }
+        assert_eq!(*st.current_voice.read().await, "Junhao",
+            "session and per-turn selections must not mutate the global voice");
+        drop(session);
+        server.abort();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
