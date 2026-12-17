@@ -993,6 +993,27 @@ void live_message(const json& message) {
     if (!std::cout) throw std::runtime_error("Live output pipe closed");
 }
 
+#ifdef _WIN32
+// Avatar Mini INT4 + INT8 reduces the modulation matrices at load time.
+// Measured on a 4090: ~16.5 GiB retained after conditioning, plus transient
+// activations. Limit the automatic fast path to the tested small profile.
+constexpr bool fits_resident_profile(size_t available, int width, int height) {
+    return available >= (size_t{21} << 30) &&
+           std::min(width, height) <= 288 && std::max(width, height) <= 512;
+}
+static_assert(fits_resident_profile(size_t{21} << 30, 288, 512));
+static_assert(!fits_resident_profile((size_t{21} << 30) - 1, 288, 480));
+static_assert(!fits_resident_profile(size_t{24} << 30, 384, 672));
+
+bool can_keep_device_weights(const Options& args) {
+    if (args.backbone_math != 2 || args.refiner_cache != 0 ||
+        !args.nanovsr.empty() || std::getenv("LOCAVATAR_WDDM_SEQUENTIAL")) return false;
+    size_t available = 0, total = 0;
+    cuda_check(cudaMemGetInfo(&available, &total));
+    return fits_resident_profile(available, args.width, args.height);
+}
+#endif
+
 int live_worker(Options args) {
 #ifdef _WIN32
     // One pipe contains JSON headers followed by raw RGB/PCM. Text mode
@@ -1020,22 +1041,30 @@ int live_worker(Options args) {
     cuda_check(cudaGetDevice(&device));
     int managed = 0;
     cuda_check(cudaDeviceGetAttribute(&managed, cudaDevAttrConcurrentManagedAccess, device));
-    // WDDM reports no concurrent managed access. The backbone and refiner
-    // together exceed 24 GiB. On such devices keep the conditioning state
-    // resident, but use the existing per-phase load/release path for the two
-    // large models. Never prefetch managed pages on unsupported devices.
+    // WDDM cannot migrate managed pages concurrently. Use ordinary device
+    // allocations for both models only when there is enough headroom. For
+    // other profiles leave the handles null: the normal offline loader
+    // constructs and releases each stage separately, even on cancellation.
+    bool resident = false;
+#ifdef _WIN32
+    resident = !managed && can_keep_device_weights(args);
+#endif
     std::optional<h3::CudaWeightSet> backbone_weights, refiner_weights;
     Model denoiser(nullptr, vidu_backbone_close);
     std::optional<Refinement> refinement;
-    if (managed) {
-        backbone_weights.emplace();
+    if (managed || resident) {
+        if (managed) backbone_weights.emplace();
         denoiser = handle(vidu_backbone_open_with_attention(args.root.string().c_str(), args.backbone_math), vidu_backbone_close, true);
-        backbone_weights->finish_allocation();
-        backbone_weights->prefetch(cudaCpuDeviceId);
-        refiner_weights.emplace();
+        if (managed) {
+            backbone_weights->finish_allocation();
+            backbone_weights->prefetch(cudaCpuDeviceId);
+            refiner_weights.emplace();
+        }
         refinement.emplace(open_refinement(args, bundle, setup));
-        refiner_weights->finish_allocation();
-        refiner_weights->prefetch(cudaCpuDeviceId);
+        if (managed) {
+            refiner_weights->finish_allocation();
+            refiner_weights->prefetch(cudaCpuDeviceId);
+        }
     }
     const auto release_temporary = [&] {
         h3::release_cuda_tensor_cache();
@@ -1059,7 +1088,19 @@ int live_worker(Options args) {
     if (!args.nanovsr.empty()) upscaler.emplace(args.nanovsr);
     if (managed) backbone_weights->prefetch(device);
     else release_temporary();
-    live_message({{"event", "ready"}, {"weight_strategy", managed ? "managed" : "sequential"},
+    if (resident) {
+        // Another process can allocate between the preflight and completion
+        // of the cold load. Leave room for a full 12-second request.
+        size_t available = 0, total = 0;
+        cuda_check(cudaMemGetInfo(&available, &total));
+        if (available < (size_t{4} << 30)) {
+            refinement.reset();
+            denoiser.reset();
+            release_temporary();
+            resident = false;
+        }
+    }
+    live_message({{"event", "ready"}, {"weight_strategy", managed ? "managed" : resident ? "resident" : "sequential"},
                   {"width", args.width * live_scale},
                   {"height", args.height * live_scale}, {"fps", fps}});
     // Requests are read on a separate thread so that {"cancel": id} can stop the active request between 0.5 s chunks.
@@ -1110,8 +1151,8 @@ int live_worker(Options args) {
             Timing timing{.benchmark = false};
             auto [codes, audio] = encode_audio(bundle, waveform, timing, &dac, &speech);
             const int style = quiet ? 1 : 0;
-            auto generated = backbone(args, anchors, audio, {styles[style]}, {text[style]}, {}, timing, managed ? &denoiser : nullptr, poll);
-            if (managed) vidu_backbone_reset(denoiser.get());
+            auto generated = backbone(args, anchors, audio, {styles[style]}, {text[style]}, {}, timing, denoiser ? &denoiser : nullptr, poll);
+            if (denoiser) vidu_backbone_reset(denoiser.get());
             poll();
             const auto transfer_start = Clock::now();
             refining = true;
@@ -1121,7 +1162,7 @@ int live_worker(Options args) {
             const auto transfer_seconds = seconds(transfer_start);
             Tensor sync_audio = at::cat({at::zeros({1, 2, frame_samples}), waveform}, 2).transpose(1, 2).contiguous();
             double first_window_seconds = 0;
-            refine(args, bundle, anchors, generated.latents, codes, timing, managed ? &*refinement : nullptr, [&](const Tensor& decoded) {
+            refine(args, bundle, anchors, generated.latents, codes, timing, refinement ? &*refinement : nullptr, [&](const Tensor& decoded) {
                 poll();
                 const auto count = std::min<int64_t>(decoded.size(0), samples / frame_samples - sent);
                 if (!count) return;
@@ -1146,18 +1187,18 @@ int live_worker(Options args) {
             live_message(result);
             const auto preload_start = Clock::now();
             restore_backbone();
-            trace({{"stage_complete", "preload_next_backbone"}, {"seconds", seconds(preload_start)}});
+            trace({{"stage_complete", managed ? "preload_next_backbone" : "release_temporary"}, {"seconds", seconds(preload_start)}});
         } catch (const Cancelled&) {
             live_message({{"event", "cancelled"}, {"frames", sent}});
             const auto restore_start = Clock::now();
             if (refining) {
-                if (managed) {
+                if (refinement) {
                     vidu_refiner_reset(refinement->model.get());
                     vidu_video_vae_reset(refinement->decoder.get());
                 }
                 restore_backbone();
             } else {
-                if (managed) vidu_backbone_reset(denoiser.get());
+                if (denoiser) vidu_backbone_reset(denoiser.get());
                 release_temporary();
             }
             trace({{"stage_complete", "cancel_restore"}, {"seconds", seconds(restore_start)}, {"refining", refining}});
@@ -1184,7 +1225,7 @@ int main(int argc, char** argv) {
                          "[--exact-duration] [--benchmark] [--inference-only] [--cache-backbone-bf16|--cache-backbone-mxfp8] [--cache-text-bf16] [--cache-refiner-bf16|--cache-refiner-mxfp8] "
                          "[--nanovsr WEIGHTS.safetensors --upscale 2|4]\n"
                          "vidu_generate --live-worker --model-root DIR --image IMAGE --avatar-size WIDTH HEIGHT "
-                         "--nanovsr WEIGHTS.safetensors --upscale 2 --output SCRATCH_DIR\n";
+                         "[--nanovsr WEIGHTS.safetensors --upscale 2] --output SCRATCH_DIR\n";
             return 0;
         }
         auto args = options(argc, argv);
