@@ -1107,49 +1107,50 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
     let idle_task = tokio::spawn(async move {
         let mut idx = 0usize;
         let mut cached: Option<(u32, u32, MockSource)> = None;
-        let mut interval = tokio::time::interval(std::time::Duration::from_micros(1_000_000 / FPS));
+        let mut interval = crate::idle_pacing::idle_clock(std::time::Duration::from_micros(1_000_000 / FPS));
         while !stop_idle.load(Ordering::Relaxed) {
             interval.tick().await;
             if reply_flag.load(Ordering::Relaxed) {
                 continue;
             }
-            let guard = st_idle.idle_loop.read().await;
-            let mut pushed = false;
-            if let Some(clip) = guard.as_ref() {
-                if !clip.frames_rgb.is_empty() {
-                    let f = idx % clip.frames_rgb.len();
-                    let pkt = pack_av_frame(
-                        clip.width,
-                        clip.height,
-                        &clip.frames_rgb[f],
-                        &clip.frames_pcm[f],
-                    );
-                    if tx_idle.send(Message::Binary(pkt)).await.is_err() {
-                        break;
-                    }
-                    idx += 1;
-                    pushed = true;
+            let Some(slot) = crate::idle_pacing::try_idle_slot(&tx_idle) else {
+                if tx_idle.is_closed() {
+                    break;
                 }
+                continue;
+            };
+            let guard = st_idle.idle_loop.read().await;
+            if let Some(clip) = guard.as_ref().filter(|clip| !clip.frames_rgb.is_empty()) {
+                let f = idx % clip.frames_rgb.len();
+                let pkt = pack_av_frame(
+                    clip.width,
+                    clip.height,
+                    &clip.frames_rgb[f],
+                    &clip.frames_pcm[f],
+                );
+                if !reply_flag.load(Ordering::Relaxed) {
+                    slot.send(Message::Binary(pkt));
+                    idx += 1;
+                }
+                continue;
             }
             drop(guard);
-            if !pushed {
-                // No engine: synthesise frames so the canvas path still runs.
-                let (mw, mh) = *st_idle.output_dims.read().await;
-                if mw > 0 && mh > 0 {
-                    let needs_build = cached
-                        .as_ref()
-                        .map(|(w, h, _)| *w != mw || *h != mh)
-                        .unwrap_or(true);
-                    if needs_build {
-                        cached = Some((mw, mh, mock_source(mw, mh, portrait_bytes.as_deref())));
-                    }
-                    let src = &cached.as_ref().expect("mock source").2;
-                    let rgb = mock_frame(src, mw, mh, idx);
-                    let pcm = vec![0u8; 8000];
-                    let pkt = pack_av_frame(mw, mh, &rgb, &pcm);
-                    if tx_idle.send(Message::Binary(pkt)).await.is_err() {
-                        break;
-                    }
+            // No engine: synthesise frames so the canvas path still runs.
+            let (mw, mh) = *st_idle.output_dims.read().await;
+            if mw > 0 && mh > 0 {
+                let needs_build = cached
+                    .as_ref()
+                    .map(|(w, h, _)| *w != mw || *h != mh)
+                    .unwrap_or(true);
+                if needs_build {
+                    cached = Some((mw, mh, mock_source(mw, mh, portrait_bytes.as_deref())));
+                }
+                let src = &cached.as_ref().expect("mock source").2;
+                let rgb = mock_frame(src, mw, mh, idx);
+                let pcm = vec![0u8; 8000];
+                let pkt = pack_av_frame(mw, mh, &rgb, &pcm);
+                if !reply_flag.load(Ordering::Relaxed) {
+                    slot.send(Message::Binary(pkt));
                     idx += 1;
                 }
             }

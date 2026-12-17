@@ -34,3 +34,6 @@ regex = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 rand = "0.8"
 sha2 = "0.10"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }

@@ -1,5 +1,6 @@
 mod asr;
 mod desktop_paths;
+mod idle_pacing;
 mod llm;
 mod local_dialogue;
 mod models;
