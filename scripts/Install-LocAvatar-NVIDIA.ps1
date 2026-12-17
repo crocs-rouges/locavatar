@@ -5,7 +5,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$RuntimeSha256
 )
 $ErrorActionPreference = 'Stop'
-$installer = Join-Path $PSScriptRoot 'LocAvatar NVIDIA Beta_0.1.2_x64-setup.exe'
+$installer = Join-Path $PSScriptRoot 'LocAvatar NVIDIA Beta_0.1.3_x64-setup.exe'
 $runtime = Join-Path $PSScriptRoot 'LocAvatar-NVIDIA-Runtime-cu124.zip'
 $install = Join-Path $env:LOCALAPPDATA 'LocAvatar NVIDIA Beta'
 foreach ($a in @(@($installer,$InstallerSha256), @($runtime,$RuntimeSha256))) {

@@ -1,6 +1,6 @@
 # LocAvatar NVIDIA Beta：Windows 安装说明
 
-内部测试版 0.1.2：Windows x64、RTX 4090（CUDA 12.4 / SM89）。不代表
+内部测试版 0.1.3：Windows x64、RTX 4090（CUDA 12.4 / SM89）。不代表
 RTX 5090、AMD 或其他显卡已经支持。需要兼容的 NVIDIA 官方驱动和
 Microsoft Visual C++ x64 运行库；不随包修改驱动或系统 PATH。
 NSIS 安装器内置 Microsoft WebView2 Evergreen 离线安装程序。主安装器
