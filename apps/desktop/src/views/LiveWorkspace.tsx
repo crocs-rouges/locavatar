@@ -22,6 +22,7 @@ import {
   VoiceEntry,
 } from "../lib/api";
 import { formatVoiceDisplayName, inferLanguageFromVoice } from "../lib/audio";
+import { DialogueInput, type DialogueMode, type MicIssue } from "../lib/dialogueInput";
 import { Locale, t } from "../lib/i18n";
 import { getDefaultPosterBlob, isTauriEnv, mossPreviewVoice } from "../lib/platform";
 
@@ -92,7 +93,14 @@ export function LiveWorkspace({
 
   const [callState, setCallState] = useState<"idle" | "connecting" | "connected">("idle");
   const [draft, setDraft] = useState("");
-  const [micAvailable, setMicAvailable] = useState(true);
+  const [input] = useState(() => new DialogueInput());
+  const [inputMode, setInputMode] = useState<DialogueMode>("text");
+  const [requestingMic, setRequestingMic] = useState(false);
+  const [micIssue, setMicIssue] = useState<MicIssue | null>(null);
+  const [sending, setSending] = useState(false);
+  const pendingText = useRef<string | null>(null);
+  const composing = useRef(false);
+  const callId = useRef(0);
   const [livePhase, setLivePhase] = useState<string>("idle");
   const [muted, setMuted] = useState(false);
   const [userTranscript, setUserTranscript] = useState("");
@@ -114,7 +122,7 @@ export function LiveWorkspace({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micProcRef = useRef<ScriptProcessorNode | null>(null);
   const nextAudioTimeRef = useRef<number>(0);
-  const micStreamRef = useRef<MediaStream | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const endpointAtRef = useRef<number>(0);
   const [nativeStreamActive, setNativeStreamActive] = useState(false);
 
@@ -147,7 +155,7 @@ export function LiveWorkspace({
     return () => {
       stopCall();
     };
-  }, []);
+  }, [endpoint]);
 
   const posterUrl = previewThumb
     ? previewThumb
@@ -222,10 +230,25 @@ export function LiveWorkspace({
         transcript: "endpoint",
         reply_text: "reacting",
         rendered: "idle",
+        turn_error: "error",
       };
       if (type) setLivePhase(phaseAlias[type] ?? type);
 
+      if (type === "ready" && ev.mode === "text" && ev.voice_unavailable && input.stream) {
+        switchToText("recognizer", false);
+      }
+      if (type === "turn_error" || type === "error") {
+        setErrorMsg(String(ev.message || ev.error || (locale === "zh" ? "对话失败" : "Dialogue failed")));
+        pendingText.current = null;
+        setSending(false);
+      }
+      if (type === "idle" || type === "rendered") setSending(false);
       if (type === "partial" || type === "transcript") {
+        if (type === "transcript" && pendingText.current === ev.text) {
+          const sent = pendingText.current;
+          pendingText.current = null;
+          setDraft((current) => current.trim() === sent ? "" : current);
+        }
         setUserTranscript(String(ev.text || ev.transcript || ""));
       } else if (type === "reply_text" || ev.reply) {
         setAvatarReply(String(ev.text || ev.reply || ""));
@@ -316,81 +339,139 @@ export function LiveWorkspace({
     }
   }
 
-  function startNativeWs(mic: MediaStream | null): Promise<boolean> {
+  // Unlock playback from the user's click/Enter, even when no recording is requested.
+  function ensurePlayback() {
+    if (!audioCtxRef.current) {
+      audioCtxRef.current = new AudioContext({ sampleRate: 48000 });
+      nextAudioTimeRef.current = audioCtxRef.current.currentTime;
+    }
+    const ctx = audioCtxRef.current;
+    if (ctx.state === "suspended") void ctx.resume().catch(() => {
+      if (ctx === audioCtxRef.current) {
+        setErrorMsg(locale === "zh" ? "无法播放声音，请检查音频设置。" : "Check your audio output.");
+      }
+    });
+    return ctx;
+  }
+
+  function disconnectCapture() {
+    const proc = micProcRef.current;
+    if (proc) {
+      proc.onaudioprocess = null;
+      proc.disconnect();
+      micProcRef.current = null;
+    }
+    micSourceRef.current?.disconnect();
+    micSourceRef.current = null;
+    setMuted(false);
+  }
+
+  function configureNative(ws: WebSocket, mode: DialogueMode) {
+    disconnectCapture();
+    const activeLlm = llmModels.find((m) => m.id === selectedLlmId);
+    ws.send(JSON.stringify({
+      type: "start", mode, language: inferredLanguage,
+      llm: activeLlm
+        ? { endpoint: activeLlm.endpoint, model: activeLlm.model, api_key: activeLlm.api_key }
+        : null,
+    }));
+    const mic = input.stream;
+    if (mode !== "voice" || !mic) return;
+    try {
+      const ctx = ensurePlayback();
+      const source = ctx.createMediaStreamSource(mic);
+      micSourceRef.current = source;
+      const proc = ctx.createScriptProcessor(1024, 1, 1);
+      micProcRef.current = proc;
+      const ratio = ctx.sampleRate / 16000;
+      proc.onaudioprocess = (ev) => {
+        if (input.stream !== mic || ws.readyState !== WebSocket.OPEN) return;
+        const channel = ev.inputBuffer.getChannelData(0);
+        const pcm = new Int16Array(Math.floor(channel.length / ratio));
+        for (let i = 0; i < pcm.length; i++) {
+          const s = Math.max(-1, Math.min(1, channel[Math.floor(i * ratio)]));
+          pcm[i] = s < 0 ? s * 32768 : s * 32767;
+        }
+        ws.send(pcm.buffer);
+      };
+      source.connect(proc);
+      proc.connect(ctx.destination);
+    } catch {
+      switchToText("unavailable");
+    }
+  }
+
+  function switchToText(reason: MicIssue | null = null, notify = true) {
+    input.reset();
+    disconnectCapture();
+    setInputMode("text");
+    setRequestingMic(false);
+    setMicIssue(reason);
+    const ws = wsRef.current;
+    if (!ws || pcRef.current) {
+      // Release playback after cancelled setup; legacy WebRTC cannot accept typed turns.
+      stopCall();
+    } else if (notify && ws.readyState === WebSocket.OPEN) {
+      configureNative(ws, "text");
+    }
+  }
+
+  async function selectVoice() {
+    if (requestingMic || input.stream || callState === "connecting") return;
+    setErrorMsg(null);
+    setMicIssue(null);
+    setRequestingMic(true);
+    try {
+      ensurePlayback();
+      const selected = await input.select("voice", () => switchToText("disconnected"));
+      if (!selected) return; // stopped or the user selected text while permission was pending
+      setRequestingMic(false);
+      if (selected.mode === "text") {
+        switchToText(selected.reason ?? "unavailable", false);
+        return;
+      }
+      setInputMode("voice");
+      const ws = wsRef.current;
+      if (ws?.readyState === WebSocket.OPEN) {
+        configureNative(ws, "voice");
+      } else {
+        await startCall();
+      }
+    } catch (error) {
+      stopCall();
+      setErrorMsg(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  function startNativeWs(): Promise<boolean> {
     return new Promise((resolve) => {
       const httpUrl = buildApiUrl(endpoint, "/api/avatar-live/native-ws");
       const wsUrl = httpUrl.startsWith("http")
         ? httpUrl.replace(/^http/, "ws")
         : `${window.location.protocol === "https:" ? "wss" : "ws"}://${window.location.host}${httpUrl}`;
-
       const ws = new WebSocket(wsUrl);
+      wsRef.current = ws;
       ws.binaryType = "arraybuffer";
-      let settled = false;
-
+      let opened = false;
       ws.onopen = () => {
-        settled = true;
-        wsRef.current = ws;
+        if (wsRef.current !== ws) return;
+        opened = true;
         setNativeStreamActive(true);
-
-        const actx = new AudioContext({ sampleRate: 48000 });
-        audioCtxRef.current = actx;
-        nextAudioTimeRef.current = actx.currentTime;
-
-        if (mic) {
-        const micSrc = actx.createMediaStreamSource(mic);
-        const proc = actx.createScriptProcessor(1024, 1, 1);
-        micProcRef.current = proc;
-        const ratio = actx.sampleRate / 16000;
-        proc.onaudioprocess = (ev) => {
-          if (ws.readyState !== WebSocket.OPEN) return;
-          const input = ev.inputBuffer.getChannelData(0);
-          const outLen = Math.floor(input.length / ratio);
-          const out = new Int16Array(outLen);
-          for (let i = 0; i < outLen; i++) {
-            const s = Math.max(-1, Math.min(1, input[Math.floor(i * ratio)]));
-            out[i] = s < 0 ? s * 32768 : s * 32767;
-          }
-          ws.send(out.buffer);
-        };
-        micSrc.connect(proc);
-        proc.connect(actx.destination);
-        }
-
-        const activeLlm = llmModels.find((m) => m.id === selectedLlmId) ?? null;
-        ws.send(
-          JSON.stringify({
-            type: "start",
-            language: inferredLanguage,
-            llm: activeLlm
-              ? {
-                  endpoint: activeLlm.endpoint,
-                  model: activeLlm.model,
-                  api_key: activeLlm.api_key,
-                }
-              : null,
-          })
-        );
+        configureNative(ws, input.stream ? "voice" : "text");
         resolve(true);
       };
-
       ws.onmessage = (ev) => {
-        if (typeof ev.data === "string") {
-          handleDataEvent(ev.data);
-        } else if (ev.data instanceof ArrayBuffer) {
-          renderNativeAvPacket(ev.data);
-        }
+        if (wsRef.current !== ws) return;
+        if (typeof ev.data === "string") handleDataEvent(ev.data);
+        else if (ev.data instanceof ArrayBuffer) renderNativeAvPacket(ev.data);
       };
-
-      ws.onerror = () => {
-        if (!settled) {
-          settled = true;
-          resolve(false);
-        }
-      };
-
       ws.onclose = () => {
-        if (settled) {
+        resolve(false);
+        if (wsRef.current !== ws) return;
+        wsRef.current = null;
+        if (opened) {
           stopCall();
+          setErrorMsg(locale === "zh" ? "对话连接已断开。" : "Dialogue disconnected.");
         }
       };
     });
@@ -398,37 +479,23 @@ export function LiveWorkspace({
 
   async function startCall() {
     if (!online || callState !== "idle") return;
+    const id = ++callId.current;
     setErrorMsg(null);
     setCallState("connecting");
-
-    let mic: MediaStream | null = null;
     try {
-      mic = await navigator.mediaDevices.getUserMedia({ audio: true });
-      micStreamRef.current = mic;
-      setMicAvailable(true);
-    } catch {
-      // No capture device (remote desktop, headless, denied permission):
-      // keep going in typed-only mode instead of blocking the session.
-      setMicAvailable(false);
-      setErrorMsg(null);
-    }
-
-    try {
-      const okNative = await startNativeWs(mic);
+      ensurePlayback();
+      const okNative = await startNativeWs();
+      if (id !== callId.current) return;
       if (okNative) {
         setCallState("connected");
         setLivePhase("ready");
         return;
       }
-
+      const mic = input.stream;
       if (!mic) {
-        setErrorMsg(
-          locale === "zh"
-            ? "未检测到麦克风，可用文字输入对话。"
-            : "No microphone found; use the text box to chat.",
-        );
-        setCallState("idle");
-        return;
+        throw new Error(locale === "zh"
+          ? "文字服务连接失败。请检查本地服务后重试。"
+          : "Text service unavailable. Check the local service and retry.");
       }
 
       const pc = new RTCPeerConnection({ iceServers: [] });
@@ -438,23 +505,26 @@ export function LiveWorkspace({
       mic.getAudioTracks().forEach((tr) => pc.addTrack(tr, mic));
 
       const dc = pc.createDataChannel("avatar");
-      dc.onmessage = (msg) => handleDataEvent(String(msg.data));
+      dc.onmessage = (msg) => {
+        if (pcRef.current === pc) handleDataEvent(String(msg.data));
+      };
 
       pc.ontrack = (ev) => {
-        if (videoRef.current && ev.streams[0]) {
+        if (pcRef.current === pc && videoRef.current && ev.streams[0]) {
           videoRef.current.srcObject = ev.streams[0];
           void videoRef.current.play().catch(() => {});
         }
       };
 
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        if (pcRef.current === pc && (pc.connectionState === "failed" || pc.connectionState === "closed")) {
           stopCall();
         }
       };
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
+      if (id !== callId.current) return;
 
       const activeLlm = llmModels.find((m) => m.id === selectedLlmId) ?? null;
       const res = await fetch(buildApiUrl(endpoint, "/api/avatar-live/offer"), {
@@ -479,9 +549,11 @@ export function LiveWorkspace({
       }
       const answer = (await res.json()) as RTCSessionDescriptionInit;
       await pc.setRemoteDescription(answer);
+      if (id !== callId.current) return;
       setCallState("connected");
       setLivePhase("ready");
     } catch (e) {
+      if (id !== callId.current) return;
       setErrorMsg(e instanceof Error ? e.message : String(e));
       stopCall();
     }
@@ -489,58 +561,90 @@ export function LiveWorkspace({
 
   async function sendText() {
     const text = draft.trim();
-    if (!text || !online) return;
-    if (callState !== "connected") {
-      await startCall();
+    if (!text || pendingText.current !== null || sending || !online ||
+        requestingMic || inputMode !== "text" || callState === "connecting" ||
+        status?.phase !== "ready" || composing.current) return;
+    if (Array.from(text).length > 2000) {
+      setErrorMsg(locale === "zh" ? "每条消息最多 2000 个字符。" : "Enter at most 2000 characters.");
+      return;
     }
-    const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    setErrorMsg(null);
+    pendingText.current = text;
+    setSending(true);
+    try {
+      if (callState === "idle") await startCall();
+      if (pendingText.current !== text) return;
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        throw new Error(locale === "zh" ? "尚未连接文字服务。" : "Text service is not connected.");
+      }
       ws.send(JSON.stringify({ type: "text", text }));
-      setDraft("");
+      // Clear only after the server echoes this turn; a dropped connection keeps the draft.
+    } catch (error) {
+      pendingText.current = null;
+      setSending(false);
+      setErrorMsg(error instanceof Error ? error.message : String(error));
     }
   }
 
   function stopCall() {
-    if (wsRef.current) {
-      try {
-        wsRef.current.send(JSON.stringify({ type: "stop" }));
-      } catch {
-        // ignore
-      }
-      wsRef.current.close();
-      wsRef.current = null;
-    }
-    micProcRef.current?.disconnect();
-    micProcRef.current = null;
+    callId.current++;
+    pendingText.current = null;
+    setSending(false);
+    setRequestingMic(false);
+    setInputMode("text");
+    const ws = wsRef.current;
+    wsRef.current = null;
+    if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "stop" }));
+    ws?.close();
+    disconnectCapture();
+    input.reset();
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
     }
     setNativeStreamActive(false);
-
-    pcRef.current?.close();
+    const pc = pcRef.current;
     pcRef.current = null;
-    micStreamRef.current?.getTracks().forEach((tr) => tr.stop());
-    micStreamRef.current = null;
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
+    pc?.close();
+    if (videoRef.current) videoRef.current.srcObject = null;
     setCallState("idle");
-    setMuted(false);
     setLivePhase("idle");
   }
 
   function toggleMute() {
     const next = !muted;
-    micStreamRef.current?.getAudioTracks().forEach((tr) => {
-      tr.enabled = !next;
-    });
+    input.stream?.getAudioTracks().forEach((track) => { track.enabled = !next; });
     setMuted(next);
   }
 
+  const zh = locale === "zh";
+  const ready = online && status?.phase === "ready";
+  const issues: Record<MicIssue, string> = zh
+    ? {
+        denied: "未获麦克风权限，已切换为文字。授权后可再试语音。",
+        missing: "未找到麦克风，已切换为文字。",
+        unavailable: "麦克风暂不可用，已切换为文字。",
+        disconnected: "麦克风已断开，已切换为文字。",
+        recognizer: "语音识别不可用，已切换为文字。请检查本地 ASR 和 VAD 模型后再试语音。",
+      }
+    : {
+        denied: "Microphone permission denied. Type instead or allow access to retry voice.",
+        missing: "No microphone found. Switched to text.",
+        unavailable: "Microphone unavailable. Switched to text.",
+        disconnected: "Microphone disconnected. Switched to text.",
+        recognizer: "Speech recognition unavailable. Switched to text. Check local ASR and VAD models before retrying voice.",
+      };
+
   const stageLabel = (() => {
     if (!online) return locale === "zh" ? "等待本地服务" : "Engine Offline";
+    if (callState === "connecting") return zh ? "正在连接" : "Connecting";
     const key = callState === "connected" ? livePhase : status?.phase ?? "ready";
+    if (callState === "connected" && (key === "ready" || key === "idle")) {
+      if (inputMode === "text") return zh ? "等待文字输入" : "Ready for text";
+      if (muted) return zh ? "已静音" : "Muted";
+      return zh ? "等你开口" : "Listening";
+    }
     const zhMap: Record<string, string> = {
       loading: "正在加载模型",
       generating_idle: "正在生成待机动作",
@@ -578,35 +682,14 @@ export function LiveWorkspace({
   const headline =
     metrics.endToSpeakMs !== undefined ? `${(metrics.endToSpeakMs / 1000).toFixed(2)} s` : "—";
 
-  const micHint =
-    callState !== "connected"
-      ? !micAvailable
-        ? locale === "zh"
-          ? "未检测到麦克风，可用文字输入"
-          : "No microphone; type instead"
-        : locale === "zh"
-          ? "尚未连接麦克风"
-          : "Microphone not connected"
-      : muted
-        ? locale === "zh"
-          ? "麦克风已静音"
-          : "Microphone muted"
-        : locale === "zh"
-          ? "可以开口说话"
-          : "Speak anytime";
-
-  const replyHint =
-    callState !== "connected"
-      ? locale === "zh"
-        ? "说一句开始对话"
-        : "Say something to start"
-      : livePhase === "endpoint" || livePhase === "reacting"
-        ? locale === "zh"
-          ? "正在生成回复"
-          : "Generating reply"
-        : locale === "zh"
-          ? "等你说完"
-          : "Listening…";
+  const micHint = inputMode === "text"
+    ? (zh ? "输入文字即可对话，无需麦克风" : "Type to chat. No microphone needed.")
+    : muted
+      ? (zh ? "麦克风已静音" : "Microphone muted")
+      : (zh ? "可以开口说话" : "Speak anytime");
+  const replyHint = sending || livePhase === "endpoint" || livePhase === "reacting"
+    ? (zh ? "正在生成回复" : "Generating reply")
+    : (zh ? "等待你的消息" : "Waiting for your message");
 
   return (
     <div className="live-page-scroll lc-scroll">
@@ -832,73 +915,99 @@ export function LiveWorkspace({
               </div>
             )}
 
-            <form
-              className="demo-row"
-              style={{ marginTop: 12 }}
-              onSubmit={(e) => {
-                e.preventDefault();
-                void sendText();
-              }}
-            >
-              <input
-                className="lc-input"
-                style={{ flex: 1 }}
-                value={draft}
-                placeholder={
-                  locale === "zh" ? "输入文字，回车发送" : "Type a message, press Enter"
-                }
-                disabled={!online || status?.phase !== "ready"}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  // Skip while an IME is composing, otherwise Enter would both
-                  // commit the composition and send the message.
-                  if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-                    e.preventDefault();
-                    void sendText();
-                  }
-                }}
-              />
-              <button
-                type="submit"
-                className="demo-btn demo-btn-primary"
-                disabled={!online || !draft.trim() || status?.phase !== "ready"}
-                title={locale === "zh" ? "发送文字" : "Send text"}
-              >
-                <Send size={15} />
-                <span>{locale === "zh" ? "发送" : "Send"}</span>
-              </button>
-            </form>
-
             <div className="demo-row" style={{ marginTop: 12 }}>
-              {callState === "idle" ? (
+              <div
+                className="demo-segmented"
+                role="group"
+                aria-label={zh ? "输入方式" : "Input mode"}
+                style={{ flex: 1 }}
+              >
+                <button
+                  type="button"
+                  aria-pressed={inputMode === "text" && !requestingMic}
+                  onClick={() => {
+                    if (inputMode === "voice" || requestingMic) switchToText();
+                  }}
+                >
+                  <MessageSquare size={13} /> {zh ? "文字" : "Text"}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={inputMode === "voice" || requestingMic}
+                  disabled={!ready || requestingMic || sending || callState === "connecting"}
+                  onClick={() => void selectVoice()}
+                >
+                  <Mic size={13} /> {zh ? "语音" : "Voice"}
+                </button>
+              </div>
+              {callState !== "idle" && (
+                <button type="button" className="demo-btn demo-btn-quiet" onClick={stopCall}>
+                  <Square size={13} /> <span>{zh ? "结束" : "Stop"}</span>
+                </button>
+              )}
+            </div>
+
+            {requestingMic ? (
+              <p className="demo-note" role="status" style={{ marginTop: 8 }}>
+                {zh ? "正在请求麦克风权限，可随时切回文字。" : "Waiting for microphone access. Switch back to Text at any time."}
+              </p>
+            ) : inputMode === "voice" ? (
+              <div className="demo-row" style={{ marginTop: 10 }}>
                 <button
                   type="button"
                   className="demo-btn demo-btn-primary demo-btn-wide"
-                  disabled={!online || status?.phase !== "ready"}
-                  onClick={() => void startCall()}
+                  disabled={callState !== "connected"}
+                  onClick={toggleMute}
                 >
-                  <Mic size={15} />
-                  <span>{t(locale, "startCall")}</span>
+                  {muted ? <MicOff size={15} /> : <Mic size={15} />}
+                  <span>{muted ? t(locale, "unmuteMic") : t(locale, "muteMic")}</span>
                 </button>
-              ) : (
-                <>
+              </div>
+            ) : (
+              <>
+                {micIssue && (
+                  <p className="demo-note" role="status" style={{ marginTop: 8 }}>
+                    {issues[micIssue]}
+                  </p>
+                )}
+                <form
+                  className="demo-row"
+                  style={{ marginTop: 10 }}
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (!composing.current) void sendText();
+                  }}
+                >
+                  <input
+                    className="lc-input"
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={draft}
+                    aria-label={zh ? "文字消息" : "Text message"}
+                    placeholder={zh ? "输入文字，回车发送" : "Type a message, press Enter"}
+                    disabled={!ready}
+                    onChange={(e) => setDraft(e.target.value)}
+                    onCompositionStart={() => { composing.current = true; }}
+                    onCompositionEnd={() => { composing.current = false; }}
+                    onBlur={() => { composing.current = false; }}
+                    onKeyDown={(e) => {
+                      if (e.key !== "Enter" || e.nativeEvent.isComposing ||
+                          composing.current || e.nativeEvent.keyCode === 229) return;
+                      e.preventDefault();
+                      void sendText();
+                    }}
+                  />
                   <button
-                    type="button"
+                    type="submit"
                     className="demo-btn demo-btn-primary"
-                    style={{ flex: 1 }}
-                    disabled={callState !== "connected"}
-                    onClick={toggleMute}
+                    disabled={!ready || !draft.trim() || sending || callState === "connecting"}
+                    title={zh ? "发送文字" : "Send text"}
                   >
-                    {muted ? <MicOff size={15} /> : <Mic size={15} />}
-                    <span>{muted ? t(locale, "unmuteMic") : t(locale, "muteMic")}</span>
+                    <Send size={15} />
+                    <span>{zh ? "发送" : "Send"}</span>
                   </button>
-                  <button type="button" className="demo-btn demo-btn-quiet" onClick={stopCall}>
-                    <Square size={13} />
-                    <span>{locale === "zh" ? "结束" : "Stop"}</span>
-                  </button>
-                </>
-              )}
-            </div>
+                </form>
+              </>
+            )}
 
             {errorMsg && <p className="demo-note demo-error">{errorMsg}</p>}
 

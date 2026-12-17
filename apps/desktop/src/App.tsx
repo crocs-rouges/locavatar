@@ -197,7 +197,11 @@ export function App() {
     void getDefaultPaths()
       .then((defaults) =>
         startBackend({
-          engine_path: defaults?.engine_path ?? launcher.enginePath,
+          // Prefer a user-selected worker, but upgrade the legacy auto-saved defaults.
+          engine_path: !launcher.enginePath || launcher.enginePath === DEFAULT_LAUNCHER.enginePath ||
+            /[\\/]build[\\/]vidu_generate\.exe$/i.test(launcher.enginePath)
+              ? defaults?.engine_path ?? launcher.enginePath
+              : launcher.enginePath,
           model_root: modelRoot,
           // Absolute paths: the raw defaults are relative to the repo root and
           // do not resolve once the app runs from another working directory.
