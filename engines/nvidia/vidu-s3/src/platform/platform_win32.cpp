@@ -58,7 +58,8 @@ void append_quoted(std::string& out, const std::string& arg) {
 
 HANDLE open_read(const std::filesystem::path& path) {
     const std::wstring wide = path.empty() ? std::wstring(L"NUL") : to_wide(path.string());
-    HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+    SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE handle = CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, &inherit,
                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) fail("Cannot open process input", GetLastError());
     return handle;
@@ -66,7 +67,8 @@ HANDLE open_read(const std::filesystem::path& path) {
 
 HANDLE open_write(const std::filesystem::path& path) {
     const std::wstring wide = to_wide(path.string());
-    HANDLE handle = CreateFileW(wide.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+    SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE handle = CreateFileW(wide.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit,
                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) fail("Cannot open process output", GetLastError());
     return handle;
@@ -112,6 +114,14 @@ size_t page_size() {
     return static_cast<size_t>(info.dwPageSize);
 }
 
+std::filesystem::path executable_dir() {
+    std::wstring path(32768, L'\0');
+    const auto count = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!count || count >= path.size()) fail("Cannot locate the running executable", GetLastError());
+    path.resize(count);
+    return std::filesystem::path(path).parent_path();
+}
+
 void set_env(const std::string& name, const std::string& value) {
     _putenv_s(name.c_str(), value.c_str());
 }
@@ -129,7 +139,13 @@ void run_process(const std::vector<std::string>& args,
     std::wstring wide_command = to_wide(command_line);
 
     HANDLE input = open_read(stdin_path);
-    HANDLE output = stdout_path.empty() ? INVALID_HANDLE_VALUE : open_write(stdout_path);
+    HANDLE output = INVALID_HANDLE_VALUE;
+    try {
+        if (!stdout_path.empty()) output = open_write(stdout_path);
+    } catch (...) {
+        CloseHandle(input);
+        throw;
+    }
 
     STARTUPINFOW startup {};
     startup.cb = sizeof(startup);

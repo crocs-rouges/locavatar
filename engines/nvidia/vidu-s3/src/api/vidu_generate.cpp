@@ -22,6 +22,10 @@
 #include "platform/platform.h"
 #include "platform/sha256.h"
 #include <thread>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 namespace {
 namespace fs = std::filesystem;
@@ -281,7 +285,11 @@ Tensor encode_image(void* handle, const Tensor& pixels, int device = 0) {
 
 std::vector<Tensor> encode_text(const fs::path& path, const std::vector<Caption>& sequence, Timing& timing,
                                 const media::Scratch& tmp, bool cache_bf16) {
+#ifdef _WIN32
+    const auto tokenizer = vidu::platform::executable_dir() / "vidu-tokenizer.exe";
+#else
     const auto tokenizer = fs::read_symlink("/proc/self/exe").parent_path() / "vidu-tokenizer";
+#endif
     const auto input = tmp.path / "prompts.json", output = tmp.path / "tokens.json";
     json text = json::array();
     for (const auto& segment : sequence) text.push_back(segment.text);
@@ -986,6 +994,12 @@ void live_message(const json& message) {
 }
 
 int live_worker(Options args) {
+#ifdef _WIN32
+    // One pipe contains JSON headers followed by raw RGB/PCM. Text mode
+    // converts LF bytes to CRLF even inside the binary payload.
+    if (_setmode(_fileno(stdout), _O_BINARY) == -1)
+        throw std::runtime_error("Cannot enable binary mode for the media pipe");
+#endif
     live_trace = true;
     fs::create_directories(args.output);
     media::Scratch tmp(args.output);
@@ -1006,20 +1020,47 @@ int live_worker(Options args) {
     cuda_check(cudaGetDevice(&device));
     int managed = 0;
     cuda_check(cudaDeviceGetAttribute(&managed, cudaDevAttrConcurrentManagedAccess, device));
-    if (!managed) throw std::runtime_error("Live worker needs CUDA concurrent managed memory");
-    h3::CudaWeightSet backbone_weights;
-    auto denoiser = handle(vidu_backbone_open_with_attention(args.root.string().c_str(), args.backbone_math), vidu_backbone_close, true);
-    backbone_weights.finish_allocation();
-    backbone_weights.prefetch(cudaCpuDeviceId);
-    h3::CudaWeightSet refiner_weights;
-    auto refinement = open_refinement(args, bundle, setup);
-    refiner_weights.finish_allocation();
-    refiner_weights.prefetch(cudaCpuDeviceId);
+    // WDDM reports no concurrent managed access. The backbone and refiner
+    // together exceed 24 GiB. On such devices keep the conditioning state
+    // resident, but use the existing per-phase load/release path for the two
+    // large models. Never prefetch managed pages on unsupported devices.
+    std::optional<h3::CudaWeightSet> backbone_weights, refiner_weights;
+    Model denoiser(nullptr, vidu_backbone_close);
+    std::optional<Refinement> refinement;
+    if (managed) {
+        backbone_weights.emplace();
+        denoiser = handle(vidu_backbone_open_with_attention(args.root.string().c_str(), args.backbone_math), vidu_backbone_close, true);
+        backbone_weights->finish_allocation();
+        backbone_weights->prefetch(cudaCpuDeviceId);
+        refiner_weights.emplace();
+        refinement.emplace(open_refinement(args, bundle, setup));
+        refiner_weights->finish_allocation();
+        refiner_weights->prefetch(cudaCpuDeviceId);
+    }
+    const auto release_temporary = [&] {
+        h3::release_cuda_tensor_cache();
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        if (!managed) {
+            // cudaFreeAsync returns blocks to the pool in stream order.
+            // Return them to the driver before loading the next stage.
+            sync();
+            cudaMemPool_t pool{};
+            cuda_check(cudaDeviceGetDefaultMemPool(&pool, device));
+            cuda_check(cudaMemPoolTrimTo(pool, 0));
+        }
+    };
+    const auto restore_backbone = [&] {
+        if (managed) refiner_weights->prefetch(cudaCpuDeviceId);
+        release_temporary();
+        if (managed) backbone_weights->prefetch(device);
+    };
     const int live_scale = args.nanovsr.empty() ? 1 : args.sr_scale;
     std::optional<vidu::NanoVsr> upscaler;
     if (!args.nanovsr.empty()) upscaler.emplace(args.nanovsr);
-    backbone_weights.prefetch(device);
-    live_message({{"event", "ready"}, {"width", args.width * live_scale},
+    if (managed) backbone_weights->prefetch(device);
+    else release_temporary();
+    live_message({{"event", "ready"}, {"weight_strategy", managed ? "managed" : "sequential"},
+                  {"width", args.width * live_scale},
                   {"height", args.height * live_scale}, {"fps", fps}});
     // Requests are read on a separate thread so that {"cancel": id} can stop the active request between 0.5 s chunks.
     struct Cancelled {};
@@ -1069,19 +1110,18 @@ int live_worker(Options args) {
             Timing timing{.benchmark = false};
             auto [codes, audio] = encode_audio(bundle, waveform, timing, &dac, &speech);
             const int style = quiet ? 1 : 0;
-            auto generated = backbone(args, anchors, audio, {styles[style]}, {text[style]}, {}, timing, &denoiser, poll);
-            vidu_backbone_reset(denoiser.get());
+            auto generated = backbone(args, anchors, audio, {styles[style]}, {text[style]}, {}, timing, managed ? &denoiser : nullptr, poll);
+            if (managed) vidu_backbone_reset(denoiser.get());
             poll();
             const auto transfer_start = Clock::now();
             refining = true;
-            backbone_weights.prefetch(cudaCpuDeviceId);
-            h3::release_cuda_tensor_cache();
-            c10::cuda::CUDACachingAllocator::emptyCache();
-            refiner_weights.prefetch(device);
+            if (managed) backbone_weights->prefetch(cudaCpuDeviceId);
+            release_temporary();
+            if (managed) refiner_weights->prefetch(device);
             const auto transfer_seconds = seconds(transfer_start);
             Tensor sync_audio = at::cat({at::zeros({1, 2, frame_samples}), waveform}, 2).transpose(1, 2).contiguous();
             double first_window_seconds = 0;
-            refine(args, bundle, anchors, generated.latents, codes, timing, &refinement, [&](const Tensor& decoded) {
+            refine(args, bundle, anchors, generated.latents, codes, timing, managed ? &*refinement : nullptr, [&](const Tensor& decoded) {
                 poll();
                 const auto count = std::min<int64_t>(decoded.size(0), samples / frame_samples - sent);
                 if (!count) return;
@@ -1105,25 +1145,20 @@ int live_worker(Options args) {
             trace(result);
             live_message(result);
             const auto preload_start = Clock::now();
-            refiner_weights.prefetch(cudaCpuDeviceId);
-            h3::release_cuda_tensor_cache();
-            c10::cuda::CUDACachingAllocator::emptyCache();
-            backbone_weights.prefetch(device);
+            restore_backbone();
             trace({{"stage_complete", "preload_next_backbone"}, {"seconds", seconds(preload_start)}});
         } catch (const Cancelled&) {
             live_message({{"event", "cancelled"}, {"frames", sent}});
             const auto restore_start = Clock::now();
             if (refining) {
-                vidu_refiner_reset(refinement.model.get());
-                vidu_video_vae_reset(refinement.decoder.get());
-                refiner_weights.prefetch(cudaCpuDeviceId);
-                h3::release_cuda_tensor_cache();
-                c10::cuda::CUDACachingAllocator::emptyCache();
-                backbone_weights.prefetch(device);
+                if (managed) {
+                    vidu_refiner_reset(refinement->model.get());
+                    vidu_video_vae_reset(refinement->decoder.get());
+                }
+                restore_backbone();
             } else {
-                vidu_backbone_reset(denoiser.get());
-                h3::release_cuda_tensor_cache();
-                c10::cuda::CUDACachingAllocator::emptyCache();
+                if (managed) vidu_backbone_reset(denoiser.get());
+                release_temporary();
             }
             trace({{"stage_complete", "cancel_restore"}, {"seconds", seconds(restore_start)}, {"refining", refining}});
         } catch (const std::exception& error) {
@@ -1137,7 +1172,11 @@ int live_worker(Options args) {
 }
 }
 
+#ifdef _WIN32
+extern "C" __declspec(dllexport) int vidu_worker_main(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--help") {
             std::cout << "vidu_generate --model-root DIR --image IMAGE --audio AUDIO --prompt TEXT [--prompt-file FILE instead] "

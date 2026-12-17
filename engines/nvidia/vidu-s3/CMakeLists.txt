@@ -34,6 +34,10 @@ if(NOT EXISTS "${LOCAVATAR_LIBTORCH_ROOT}/include/ATen/ATen.h")
 endif()
 
 add_library(vidu_torch INTERFACE)
+if(MSVC)
+    # ATen CUDA kernels register dynamically; force the same import as LibTorch's own CMake targets.
+    target_link_options(vidu_torch INTERFACE "LINKER:/INCLUDE:?warp_size@cuda@at@@YAHXZ")
+endif()
 target_include_directories(vidu_torch SYSTEM INTERFACE "${LOCAVATAR_LIBTORCH_ROOT}/include"
     "${LOCAVATAR_LIBTORCH_ROOT}/include/torch/csrc/api/include")
 foreach(component torch_cpu torch_cuda c10 c10_cuda)
@@ -180,9 +184,23 @@ else()
 endif()
 add_custom_target(vidu_tokenizer_cli DEPENDS "${tokenizer_output}")
 
-add_executable(vidu_generate src/api/vidu_generate.cpp src/api/vidu_native_media.cpp src/models/nanovsr.cpp)
+set(vidu_generate_sources src/api/vidu_generate.cpp src/api/vidu_native_media.cpp src/models/nanovsr.cpp)
+if(WIN32)
+    # Loading CUDA-aware LibTorch imports during EXE startup can deadlock the
+    # Windows loader before main. Initialize the driver from main, then load
+    # ATen CUDA registrations and the worker in the same process.
+    add_library(vidu_worker MODULE ${vidu_generate_sources})
+    target_link_libraries(vidu_worker PRIVATE vidu_avatar vidu_refiner vidu_conditioning vidu_torch)
+    set_target_properties(vidu_worker PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS OFF
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
+    add_executable(vidu_generate src/platform/worker_main_win32.cpp)
+    target_link_libraries(vidu_generate PRIVATE CUDA::cudart)
+    add_dependencies(vidu_generate vidu_worker)
+else()
+    add_executable(vidu_generate ${vidu_generate_sources})
+    target_link_libraries(vidu_generate PRIVATE vidu_avatar vidu_refiner vidu_conditioning vidu_torch)
+endif()
 add_dependencies(vidu_generate vidu_tokenizer_cli)
-target_link_libraries(vidu_generate PRIVATE vidu_avatar vidu_refiner vidu_conditioning vidu_torch)
 add_executable(vidu_validate src/api/vidu_validate.cpp)
 target_link_libraries(vidu_validate PRIVATE vidu_avatar)
 
