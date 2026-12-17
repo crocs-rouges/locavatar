@@ -13,6 +13,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -64,6 +65,27 @@ struct CloneDraft {
     duration_s: f64,
 }
 
+// A receipt identifies bytes actually applied, not a mutable source path.
+// It lives under the same exclusive lease as portrait changes and calls.
+#[derive(PartialEq, Eq)]
+struct AppliedPortrait {
+    source: [u8; 32],
+    size: String,
+    fit: String,
+    native: bool,
+}
+
+impl AppliedPortrait {
+    fn new(bytes: &[u8], size: &str, fit: &str, native: bool) -> Self {
+        Self {
+            source: Sha256::digest(bytes).into(),
+            size: size.into(),
+            fit: fit.into(),
+            native,
+        }
+    }
+}
+
 pub struct NativeEngineState {
     pub paths: EnginePaths,
     pub phase: RwLock<String>,
@@ -80,25 +102,25 @@ pub struct NativeEngineState {
     pub vad_path: PathBuf,
     pub idle_loop: RwLock<Option<RenderedClip>>,
     pub clone_drafts: Mutex<HashMap<String, CloneDraft>>,
-    pub active_session: AtomicBool,
     pub next_req_id: AtomicU64,
     pub logs: Mutex<Vec<String>>,
-    portrait_update: Mutex<()>,
+    video_lease: Arc<Mutex<Option<AppliedPortrait>>>,
 }
 
 impl NativeEngineState {
     pub fn new(paths: EnginePaths) -> Arc<Self> {
         let vad_path = paths.model_root.join("vad").join("silero_vad.onnx");
         let portrait_png = paths.work_dir.join("portrait_fitted.png");
-        let upscale = local_upscaler(&paths.model_root);
         Arc::new(Self {
             paths,
             phase: RwLock::new("loading".to_string()),
             error: RwLock::new(None),
-            size: RwLock::new(if upscale { "288x2" } else { DEFAULT_SIZE }.to_string()),
+            // Installing NanoVSR exposes the option; only an explicit choice
+            // may opt out of the faster native-resident path.
+            size: RwLock::new(DEFAULT_SIZE.to_string()),
             fit: RwLock::new("pad".to_string()),
             avatar_dims: RwLock::new((288, 512)),
-            output_dims: RwLock::new(if upscale { (576, 1024) } else { (288, 512) }),
+            output_dims: RwLock::new((288, 512)),
             portrait_png: RwLock::new(portrait_png),
             current_voice: RwLock::new(String::new()),
             worker: Mutex::new(None),
@@ -107,10 +129,9 @@ impl NativeEngineState {
             vad_path,
             idle_loop: RwLock::new(None),
             clone_drafts: Mutex::new(HashMap::new()),
-            active_session: AtomicBool::new(false),
             next_req_id: AtomicU64::new(1),
             logs: Mutex::new(Vec::new()),
-            portrait_update: Mutex::new(()),
+            video_lease: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -123,7 +144,26 @@ impl NativeEngineState {
         g.push(s);
     }
 
+    async fn can_reuse_portrait(&self, receipt: &AppliedPortrait) -> bool {
+        if self.phase.read().await.as_str() != "ready"
+            || self.error.read().await.is_some()
+            || !self.portrait_png.read().await.is_file()
+        {
+            return false;
+        }
+        let mut guard = self.worker.lock().await;
+        match guard.as_mut() {
+            None => !receipt.native,
+            Some(worker) => {
+                receipt.native && worker.is_alive()
+                    && (worker.width, worker.height) == *self.output_dims.read().await
+                    && self.idle_loop.read().await.as_ref().is_some_and(|clip| !clip.frames_rgb.is_empty())
+            }
+        }
+    }
+
     pub async fn initialize(&self) -> Result<(), String> {
+        let mut applied = self.video_lease.lock().await;
         *self.phase.write().await = "loading".to_string();
         *self.error.write().await = None;
 
@@ -134,15 +174,18 @@ impl NativeEngineState {
         let saved = self.paths.work_dir.join("applied_portrait.bin");
         let fitted = std::fs::read(&saved)
             .ok()
-            .and_then(|p| fit_portrait(&p, &out_png, &size, &fit).ok());
-        let (aw, ah, ow, oh) = match fitted {
-            Some(dims) => dims,
+            .and_then(|p| fit_portrait(&p, &out_png, &size, &fit).ok().map(|dims| (p, dims)));
+        let (src, (aw, ah, ow, oh)) = match fitted {
+            Some(valid) => valid,
             None => {
                 let src = std::fs::read(&self.paths.image_path)
                     .map_err(|e| format!("Read default portrait failed: {}", e))?;
-                fit_portrait(&src, &out_png, &size, &fit)?
+                let dims = fit_portrait(&src, &out_png, &size, &fit)?;
+                (src, dims)
             }
         };
+        let receipt = AppliedPortrait::new(&src, &size, &fit, self.paths.engine_path.is_file());
+        drop(src);
         *self.avatar_dims.write().await = (aw, ah);
         *self.output_dims.write().await = (ow, oh);
         *self.portrait_png.write().await = out_png.clone();
@@ -150,7 +193,7 @@ impl NativeEngineState {
         let (_, scale) = parse_size_preset(&size)?;
         // The native video engine is optional: without it the app still runs,
         // with TTS/ASR available and video generation disabled.
-        if self.paths.engine_path.is_file() {
+        if receipt.native {
             self.log(format!("Spawning native vidu_generate worker ({}x{}, scale={})", aw, ah, scale)).await;
 
             let worker = NativeWorker::spawn(
@@ -188,6 +231,7 @@ impl NativeEngineState {
             Err(error) => self.log(format!("TTS initialization task failed: {error}")).await,
         }
 
+        *applied = Some(receipt);
         *self.phase.write().await = "ready".to_string();
         self.log("LocAvatar native engine ready.").await;
         Ok(())
@@ -291,7 +335,7 @@ impl NativeEngineState {
             phase,
             error,
             languages: vec!["zh".to_string(), "en".to_string()],
-            busy: self.active_session.load(Ordering::Relaxed),
+            busy: self.video_lease.try_lock().is_err(),
             configured_dialogue: false,
             sizes: available_sizes(local_upscaler(&self.paths.model_root))
                 .into_iter().map(String::from).collect(),
@@ -354,12 +398,10 @@ async fn handle_portrait(
     State(st): State<Arc<NativeEngineState>>,
     mut mp: Multipart,
 ) -> Response {
-    let Ok(_update) = st.portrait_update.try_lock() else {
-        return (StatusCode::CONFLICT, "A portrait is already being applied").into_response();
+    let Ok(mut applied) = st.video_lease.try_lock() else {
+        return (StatusCode::CONFLICT, "A call or portrait update is already active").into_response();
     };
-    if st.active_session.load(Ordering::Acquire)
-        || !matches!(st.phase.read().await.as_str(), "ready" | "error")
-    {
+    if !matches!(st.phase.read().await.as_str(), "ready" | "error") {
         return (StatusCode::CONFLICT, "Wait for the desktop to be ready and stop any active call").into_response();
     }
     let mut size = st.size.read().await.clone();
@@ -406,6 +448,13 @@ async fn handle_portrait(
         },
     };
 
+    let receipt = AppliedPortrait::new(&src, &size, &fit, st.paths.engine_path.is_file());
+    if applied.as_ref() == Some(&receipt) && st.can_reuse_portrait(&receipt).await {
+        return Json(serde_json::json!({
+            "size": size, "fit": fit, "phase": "ready", "unchanged": true
+        })).into_response();
+    }
+
     // Stage and validate geometry before changing any live state. A rejected
     // image must not poison the currently running model or its saved portrait.
     let revision = st.next_req_id.fetch_add(1, Ordering::Relaxed);
@@ -422,7 +471,7 @@ async fn handle_portrait(
     *st.error.write().await = None;
     *st.idle_loop.write().await = None;
     *st.worker.lock().await = None;
-    let worker = if st.paths.engine_path.is_file() {
+    let worker = if receipt.native {
         let path = st.paths.engine_path.clone();
         let models = st.paths.model_root.clone();
         let work = st.paths.work_dir.clone();
@@ -471,8 +520,11 @@ async fn handle_portrait(
             Err(e) => st.log(format!("Idle animation unavailable; using the applied portrait: {e}")).await,
         }
     }
+    *applied = Some(receipt);
     *st.phase.write().await = "ready".to_string();
-    Json(serde_json::json!({ "size": size, "fit": fit, "phase": "ready" })).into_response()
+    Json(serde_json::json!({
+        "size": size, "fit": fit, "phase": "ready", "unchanged": false
+    })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -752,7 +804,18 @@ async fn handle_native_ws(
     ws: WebSocketUpgrade,
     State(st): State<Arc<NativeEngineState>>,
 ) -> Response {
-    ws.on_upgrade(move |socket| run_ws_session(socket, st))
+    // Reserve before the HTTP 101, not after the socket task is scheduled.
+    // Dropping the callback on a failed upgrade also releases the lease.
+    let Ok(lease) = st.video_lease.clone().try_lock_owned() else {
+        return (StatusCode::CONFLICT, "A call or portrait update is already active").into_response();
+    };
+    if st.phase.read().await.as_str() != "ready" {
+        return (StatusCode::CONFLICT, "Wait for the desktop to be ready").into_response();
+    }
+    ws.on_upgrade(move |socket| async move {
+        let _lease = lease;
+        run_ws_session(socket, st).await;
+    })
 }
 
 async fn send_event(tx: &mpsc::Sender<Message>, json: serde_json::Value) {
@@ -966,7 +1029,6 @@ mod tests {
 }
 
 async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
-    st.active_session.store(true, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
 
@@ -1166,7 +1228,6 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
     stop_flag.store(true, Ordering::Relaxed);
     idle_task.abort();
     send_task.abort();
-    st.active_session.store(false, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1275,5 +1336,106 @@ mod portrait_regressions {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(portraits[0], portraits[1], "geometry alone cannot signal a new portrait");
         assert_eq!(pixels, [[220, 10, 5], [1, 30, 200], [1, 30, 200]]);
+    }
+
+    #[tokio::test]
+    async fn installed_upscaler_is_opt_in() {
+        let paths = paths("nano-default");
+        let dir = paths.work_dir.clone();
+        let models = paths.model_root.join("upscale_models");
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(models.join("nanovsr_644k_x4.safetensors"), b"present").unwrap();
+        let state = NativeEngineState::new(paths);
+        let status = state.status_snapshot().await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(status.size, "288");
+        assert_eq!((status.output_width, status.output_height), (288, 512));
+    }
+
+    async fn post_image(addr: std::net::SocketAddr, upload: Option<&[u8]>, size: &str, fit: &str) -> reqwest::Response {
+        let mut body = format!("--p\r\nContent-Disposition: form-data; name=\"size\"\r\n\r\n{size}\r\n--p\r\nContent-Disposition: form-data; name=\"fit\"\r\n\r\n{fit}\r\n").into_bytes();
+        if let Some(bytes) = upload {
+            body.extend_from_slice(b"--p\r\nContent-Disposition: form-data; name=\"portrait\"; filename=\"face.png\"\r\nContent-Type: image/png\r\n\r\n");
+            body.extend_from_slice(bytes);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(b"--p--\r\n");
+        reqwest::Client::new().post(format!("http://{addr}/portrait"))
+            .header("content-type", "multipart/form-data; boundary=p")
+            .body(body).send().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn same_portrait_and_profile_keep_revision_but_failed_state_and_changes_rebuild() {
+        let paths = paths("profile");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        *st.phase.write().await = "ready".to_string();
+        let app = Router::new().route("/portrait", post(handle_portrait)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(32, 48).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let bytes = bytes.into_inner();
+        assert_eq!(post_image(addr, Some(&bytes), "288", "pad").await.status(), StatusCode::OK);
+        let revision = st.next_req_id.load(Ordering::Relaxed);
+        let poster = st.portrait_png.read().await.clone();
+        for upload in [None, Some(bytes.as_slice())] {
+            let res = post_image(addr, upload, "288", "pad").await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(st.next_req_id.load(Ordering::Relaxed), revision, "no image fitting or idle requests");
+            assert_eq!(*st.portrait_png.read().await, poster);
+            assert_eq!(res.json::<serde_json::Value>().await.unwrap()["unchanged"], true);
+        }
+        *st.phase.write().await = "error".into();
+        assert_eq!(post_image(addr, None, "288", "pad").await.status(), StatusCode::OK);
+        assert_eq!(st.next_req_id.load(Ordering::Relaxed), revision + 1);
+        let path = st.portrait_png.read().await.clone();
+        std::fs::remove_file(path).unwrap();
+        for (i, (size, fit)) in [("288", "pad"), ("288", "crop"), ("384", "crop")].into_iter().enumerate() {
+            assert_eq!(post_image(addr, None, size, fit).await.status(), StatusCode::OK);
+            assert_eq!(st.next_req_id.load(Ordering::Relaxed), revision + 2 + i as u64);
+        }
+        assert_eq!(post_image(addr, None, "384x2", "crop").await.status(), StatusCode::BAD_REQUEST);
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn session_and_portrait_have_one_exclusive_admission_guard() {
+        let paths = paths("admission");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        let app = Router::new()
+            .route("/portrait", post(handle_portrait))
+            .route("/ws", get(handle_native_ws))
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let ws = || client.get(format!("http://{addr}/ws"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Version", "13").send();
+        assert_eq!(ws().await.unwrap().status(), StatusCode::CONFLICT, "loading");
+        *st.phase.write().await = "ready".into();
+        let first = ws().await.unwrap();
+        assert_eq!(first.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let session = first.upgrade().await.unwrap();
+        assert_eq!(ws().await.unwrap().status(), StatusCode::CONFLICT, "second session");
+        assert!(st.status_snapshot().await.busy);
+        assert_eq!(post_image(addr, None, "288", "pad").await.status(), StatusCode::CONFLICT);
+        drop(session);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while st.status_snapshot().await.busy {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(post_image(addr, None, "288", "pad").await.status(), StatusCode::OK);
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

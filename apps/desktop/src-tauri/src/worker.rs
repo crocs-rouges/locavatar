@@ -159,6 +159,10 @@ impl NativeWorker {
         else { format!(": {}", String::from_utf8_lossy(&data).trim()) }
     }
 
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
     pub fn cancel_handle(&self) -> Arc<Mutex<ChildStdin>> {
         self.stdin.clone()
     }
