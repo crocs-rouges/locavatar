@@ -26,6 +26,7 @@ import { formatVoiceDisplayName, inferLanguageFromVoice } from "../lib/audio";
 import { DialogueInput, type DialogueMode, type MicIssue } from "../lib/dialogueInput";
 import { Locale, t } from "../lib/i18n";
 import { decodeNativeFrame, NativeVideoPlayout, scheduleNativeAudio, type NativeVideoFrame } from "../lib/nativeVideoPlayout";
+import { OpaqueRgbPixels } from "../lib/nativeVideoPixels";
 import { getDefaultPosterBlob, isTauriEnv, mossPreviewVoice } from "../lib/platform";
 
 interface LiveWorkspaceProps {
@@ -117,7 +118,7 @@ export function LiveWorkspace({
   const nextAudioTimeRef = useRef<number>(0);
   const playout = useRef(new NativeVideoPlayout<NativeVideoFrame>()).current;
   const refreshRef = useRef<number | null>(null);
-  const imageDataRef = useRef<ImageData | null>(null);
+  const imageDataRef = useRef<{ image: ImageData; pixels: OpaqueRgbPixels } | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const endpointAtRef = useRef<number>(0);
   const [nativeStreamActive, setNativeStreamActive] = useState(false);
@@ -331,19 +332,13 @@ export function LiveWorkspace({
     }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    let image = imageDataRef.current;
-    if (!image || image.width !== width || image.height !== height) {
-      image = ctx.createImageData(width, height);
-      imageDataRef.current = image;
+    let target = imageDataRef.current;
+    if (!target || target.image.width !== width || target.image.height !== height) {
+      const image = ctx.createImageData(width, height);
+      target = { image, pixels: new OpaqueRgbPixels(image.data) };
+      imageDataRef.current = target;
     }
-    const dst = image.data;
-    for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
-      dst[j] = rgb[i];
-      dst[j + 1] = rgb[i + 1];
-      dst[j + 2] = rgb[i + 2];
-      dst[j + 3] = 255;
-    }
-    ctx.putImageData(image, 0, 0);
+    if (target.pixels.write(rgb)) ctx.putImageData(target.image, 0, 0);
   }
 
   function requestNativeRefresh() {
