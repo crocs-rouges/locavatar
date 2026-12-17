@@ -1,5 +1,6 @@
 mod asr;
 mod llm;
+mod local_dialogue;
 mod models;
 mod portrait;
 mod sentencepiece;
@@ -353,12 +354,19 @@ fn probe_disk() -> (u64, u64) {
 fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
         .data_dir()
-        .map(|d| d.join("LocAvatar"))
+        .map(|d| d.join(if is_nvidia_package(app) { "LocAvatar NVIDIA Beta" } else { "LocAvatar" }))
         .map_err(|e| e.to_string())
 }
 
+fn is_nvidia_package(app: &tauri::AppHandle) -> bool {
+    app.config().identifier == "app.locraft.locavatar.nvidia"
+}
+
 fn models_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    Ok(app_data_dir(app)?.join("models"))
+    match std::env::var_os("LOCAVATAR_MODEL_ROOT").filter(|path| !path.is_empty()) {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => Ok(app_data_dir(app)?.join("models")),
+    }
 }
 
 fn manifest_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -394,36 +402,50 @@ fn models_manifest(app: tauri::AppHandle) -> Result<models::Manifest, String> {
     load_manifest(&app)
 }
 
-#[tauri::command]
-/// Resolves the video engine binary: a bundled sidecar first, then the build
-/// tree used during development.
-fn engine_binary_path(app: &tauri::AppHandle) -> Option<PathBuf> {
-    if let Ok(dir) = app.path().resource_dir() {
-        for name in ["vidu_generate.exe", "vidu_generate"] {
-            let candidate = dir.join("engine").join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+/// Use the same engine resolution for provisioning and for backend launch.
+fn engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
+    if is_nvidia_package(app) {
+        return app
+            .path()
+            .resource_dir()
+            .unwrap_or_else(|_| root.join(".locavatar"))
+            .join("resources")
+            .join("win-nvidia")
+            .join("vidu_generate.exe");
+    }
+
+    let executable = if cfg!(target_os = "windows") { "vidu_generate.exe" } else { "vidu_generate" };
+    if let Ok(resources) = app.path().resource_dir() {
+        let bundled = resources.join("engine").join(executable);
+        if bundled.is_file() {
+            return bundled;
         }
     }
-    let root = find_project_root();
-    for relative in [
-        "build/vidu_generate.exe",
-        "build/vidu_generate",
-        "build-sm75/vidu_generate",
-    ] {
-        let candidate = root.join(relative);
-        if candidate.is_file() {
-            return Some(candidate);
+
+    if cfg!(target_os = "windows") {
+        let native = root.join("build-win").join("bin");
+        if native.join(executable).is_file()
+            && native.join("vidu_worker.dll").is_file()
+            && native.join("vidu-tokenizer.exe").is_file()
+        {
+            return native.join(executable);
         }
+        return root.join("build").join(executable);
     }
-    None
+
+    let built = root.join("build").join(executable);
+    if built.is_file() {
+        built
+    } else {
+        root.join("build-sm75").join(executable)
+    }
 }
 
+#[tauri::command]
 fn models_status(app: tauri::AppHandle) -> Result<models::StatusReport, String> {
     let manifest = load_manifest(&app)?;
     let mut report = models::status(&manifest, &models_root(&app)?);
-    report.engine_available = engine_binary_path(&app).is_some();
+    report.engine_available = engine_binary_path(&app, &find_project_root()).is_file();
     Ok(report)
 }
 
@@ -462,13 +484,9 @@ fn models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
 fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
     let root = find_project_root();
     let data_dir = app_data_dir(&app).unwrap_or_else(|_| root.join(".locavatar"));
-    let model_root = data_dir.join("models");
+    let model_root = models_root(&app).unwrap_or_else(|_| data_dir.join("models"));
     let work_dir = data_dir.join("work");
-    let engine_path = if cfg!(target_os = "windows") {
-        root.join("build").join("vidu_generate.exe")
-    } else {
-        root.join("build-sm75").join("vidu_generate")
-    };
+    let engine_path = engine_binary_path(&app, &root);
     let image_path = {
         let p1 = root.join("assets").join("demo").join("avatar_example_image.png");
         let p2 = root.join("assets").join("portrait.png");
@@ -480,7 +498,9 @@ fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
             .ok()
             .map(|d| d.join("resources").join("portrait.png"))
             .filter(|p| p.is_file());
-        if p1.is_file() {
+        if is_nvidia_package(&app) {
+            bundled.unwrap_or_else(|| PathBuf::from("resources/portrait.png"))
+        } else if p1.is_file() {
             p1
         } else if p2.is_file() {
             p2
@@ -984,8 +1004,8 @@ async fn get_backend_logs(state: State<'_, SharedHost>) -> Result<Vec<String>, S
 }
 
 #[tauri::command]
-async fn start_backend(state: State<'_, SharedHost>, args: StartNativeArgs) -> Result<BackendState, String> {
-    let port = args.port.unwrap_or(8894);
+async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args: StartNativeArgs) -> Result<BackendState, String> {
+    let port = args.port.unwrap_or(if is_nvidia_package(&app) { 18894 } else { 8894 });
     let endpoint = format!("http://127.0.0.1:{}", port);
 
     {

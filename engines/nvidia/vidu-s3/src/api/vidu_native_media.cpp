@@ -202,7 +202,16 @@ json mux(const std::filesystem::path& path, const at::Tensor& frames, const at::
     auto pcm = at::cat({at::zeros({1, 2, rate / fps}), audio}, 2).slice(2, 0, samples);
     if (pcm.size(2) != samples) throw std::runtime_error("Audio does not cover the output timeline");
     write_tensor(pcm_raw, (pcm * 32768).floor().clamp(-32768, 32767).to(at::kShort).transpose(1, 2).contiguous());
-    const auto watermark = "drawtext=text='AI-generated':fontcolor=white@0.15:fontsize=" + std::to_string(std::max<int64_t>(18, width / 32)) +
+    std::string font;
+#ifdef _WIN32
+    // Windows FFmpeg builds may crash when drawtext uses a missing default
+    // fontconfig. Use a system font explicitly; escape the drive separator
+    // for the filter parser (CreateProcess itself does not use a shell).
+    auto path_arg = vidu::platform::watermark_font().generic_string();
+    if (auto colon = path_arg.find(':'); colon != std::string::npos) path_arg.insert(colon, "\\");
+    font = "fontfile='" + path_arg + "':";
+#endif
+    const auto watermark = "drawtext=" + font + "text='AI-generated':fontcolor=white@0.15:fontsize=" + std::to_string(std::max<int64_t>(18, width / 32)) +
         ":x=w-tw-10:y=h-th-10:shadowcolor=black@0.10:shadowx=1:shadowy=1";
     run({"ffmpeg", "-v", "error", "-n", "-f", "rawvideo", "-pixel_format", "rgb24", "-video_size",
          std::to_string(width) + "x" + std::to_string(height), "-framerate", "24", "-i", rgb_raw.string(),

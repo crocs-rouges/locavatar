@@ -1,7 +1,7 @@
 {
     "schema":  1,
     "repo":  "locraftapp/vidu-s3-avatar-mini-int4",
-    "revision":  "main",
+    "revision":  "30d223fc2caafceb1785193a38465d8ca0ea8bad",
     "generated_at":  "2026-12-13T15:07:46.1768350+08:00",
     "variant":  "int4-int8",
     "total_bytes":  42580233524,
@@ -161,35 +161,10 @@
                        },
                        {
                            "id":  "audio",
-                           "label":  "Speech (TTS/ASR/VAD)",
+                           "label":  "Speech synthesis (MOSS TTS)",
                            "required":  true,
-                           "size_bytes":  1005082843,
+                           "size_bytes":  763205247,
                            "files":  [
-                                         {
-                                             "path":  "asr/sensevoice-small-int8/LICENSE",
-                                             "size":  71,
-                                             "sha256":  "221c6df10b0931a5629adad671ea48fb7747e034c414b6d2bfa275bc3dd4ea17"
-                                         },
-                                         {
-                                             "path":  "asr/sensevoice-small-int8/model.int8.onnx",
-                                             "size":  239233841,
-                                             "sha256":  "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
-                                         },
-                                         {
-                                             "path":  "asr/sensevoice-small-int8/model.yaml",
-                                             "size":  162,
-                                             "sha256":  "e1ac113fad741781d83ff728fb8f96040a83b38abbc5f52b446be20206fe5156"
-                                         },
-                                         {
-                                             "path":  "asr/sensevoice-small-int8/README.md",
-                                             "size":  104,
-                                             "sha256":  "763991a00edaea534ab36bf1b7cf89e61e911666dcfabbba71f91f9f7c593a63"
-                                         },
-                                         {
-                                             "path":  "asr/sensevoice-small-int8/tokens.txt",
-                                             "size":  315894,
-                                             "sha256":  "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
-                                         },
                                          {
                                              "path":  "tts/moss-tts-nano-onnx/model.yaml",
                                              "size":  498,
@@ -289,6 +264,39 @@
                                              "path":  "tts/moss-tts-nano-onnx/SHA256SUMS",
                                              "size":  2249,
                                              "sha256":  "c8c278755aa69380c8ed355c54566148274f76a3f28a7a38cbfad3dc852b7c1e"
+                                         }
+                                     ]
+                       },
+                       {
+                           "id":  "voice_input",
+                           "label":  "Voice input (SenseVoice ASR + Silero VAD)",
+                           "required":  false,
+                           "size_bytes":  241877596,
+                           "files":  [
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/LICENSE",
+                                             "size":  71,
+                                             "sha256":  "221c6df10b0931a5629adad671ea48fb7747e034c414b6d2bfa275bc3dd4ea17"
+                                         },
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/model.int8.onnx",
+                                             "size":  239233841,
+                                             "sha256":  "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+                                         },
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/model.yaml",
+                                             "size":  162,
+                                             "sha256":  "e1ac113fad741781d83ff728fb8f96040a83b38abbc5f52b446be20206fe5156"
+                                         },
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/README.md",
+                                             "size":  104,
+                                             "sha256":  "763991a00edaea534ab36bf1b7cf89e61e911666dcfabbba71f91f9f7c593a63"
+                                         },
+                                         {
+                                             "path":  "asr/sensevoice-small-int8/tokens.txt",
+                                             "size":  315894,
+                                             "sha256":  "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
                                          },
                                          {
                                              "path":  "vad/silero_vad.onnx",

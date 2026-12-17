@@ -486,7 +486,8 @@ pub const SMALL_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MOCK_BIG_THRESHOLD: u64 = 1 << 30;
 
 pub fn mock_big_cache() -> bool {
-    matches!(std::env::var("LOCAVATAR_MOCK_BIG_CACHE").as_deref(), Ok("1"))
+    option_env!("LOCAVATAR_NVIDIA_RELEASE").is_none()
+        && matches!(std::env::var("LOCAVATAR_MOCK_BIG_CACHE").as_deref(), Ok("1"))
 }
 
 /// Abort a transfer when no chunk arrives for this long; the partial file is

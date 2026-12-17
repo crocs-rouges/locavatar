@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -39,6 +40,7 @@ pub struct NativeWorker {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
+    diagnostics: Arc<Mutex<VecDeque<u8>>>,
     pub fps: u32,
     pub width: u32,
     pub height: u32,
@@ -93,32 +95,68 @@ impl NativeWorker {
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn vidu_generate worker: {}", e))?;
-        let stdin = child.stdin.take().ok_or("Missing worker stdin")?;
-        let stdout = child.stdout.take().ok_or("Missing worker stdout")?;
-        let mut reader = BufReader::new(stdout);
-
-        let mut line = String::new();
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
-            if n == 0 {
-                return Err("vidu_generate worker exited before ready".to_string());
-            }
-            if let Ok(ev) = serde_json::from_str::<WorkerEvent>(line.trim()) {
-                if ev.event == "ready" {
-                    return Ok(Self {
-                        child,
-                        stdin: Arc::new(Mutex::new(stdin)),
-                        stdout: reader,
-                        fps: ev.fps.unwrap_or(24),
-                        width: ev.width.unwrap_or(avatar_w * scale),
-                        height: ev.height.unwrap_or(avatar_h * scale),
-                    });
-                } else if ev.event == "error" {
-                    return Err(ev.message.unwrap_or_else(|| "Worker startup error".to_string()));
+        // Continuously drain native diagnostics. A long-running worker can
+        // otherwise fill its stderr pipe and silently deadlock mid-response.
+        let diagnostics = Arc::new(Mutex::new(VecDeque::with_capacity(4096)));
+        if let Some(mut stderr) = child.stderr.take() {
+            let tail = diagnostics.clone();
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 1024];
+                while let Ok(size) = stderr.read(&mut buffer) {
+                    if size == 0 { break; }
+                    if let Ok(mut bytes) = tail.lock() {
+                        let discard = (bytes.len() + size).saturating_sub(4096);
+                        bytes.drain(..discard);
+                        bytes.extend(&buffer[..size]);
+                    }
+                }
+            });
+        }
+        let ready = (|| -> Result<_, String> {
+            let stdin = child.stdin.take().ok_or("Missing worker stdin")?;
+            let stdout = child.stdout.take().ok_or("Missing worker stdout")?;
+            let mut reader = BufReader::new(stdout);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("vidu_generate worker exited before ready".to_string());
+                }
+                if let Ok(ev) = serde_json::from_str::<WorkerEvent>(line.trim()) {
+                    if ev.event == "ready" {
+                        return Ok((stdin, reader, ev));
+                    }
+                    if ev.event == "error" {
+                        return Err(ev.message.unwrap_or_else(|| "Worker startup error".to_string()));
+                    }
                 }
             }
-        }
+        })();
+        let (stdin, reader, ev) = match ready {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{error}{}", Self::diagnostic_suffix(&diagnostics)));
+            }
+        };
+        Ok(Self {
+            child,
+            stdin: Arc::new(Mutex::new(stdin)),
+            stdout: reader,
+            diagnostics,
+            fps: ev.fps.unwrap_or(24),
+            width: ev.width.unwrap_or(avatar_w * scale),
+            height: ev.height.unwrap_or(avatar_h * scale),
+        })
+    }
+
+    fn diagnostic_suffix(tail: &Mutex<VecDeque<u8>>) -> String {
+        let Ok(bytes) = tail.lock() else { return String::new(); };
+        let data: Vec<u8> = bytes.iter().copied().collect();
+        if data.is_empty() { String::new() }
+        else { format!(": {}", String::from_utf8_lossy(&data).trim()) }
     }
 
     pub fn cancel_handle(&self) -> Arc<Mutex<ChildStdin>> {
@@ -166,7 +204,7 @@ impl NativeWorker {
             line.clear();
             let n = self.stdout.read_line(&mut line).map_err(|e| e.to_string())?;
             if n == 0 {
-                return Err("vidu_generate worker closed stdout unexpectedly".to_string());
+                return Err(format!("vidu_generate worker closed stdout unexpectedly{}", Self::diagnostic_suffix(&self.diagnostics)));
             }
             let ev: WorkerEvent = match serde_json::from_str(line.trim()) {
                 Ok(v) => v,

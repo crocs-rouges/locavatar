@@ -34,9 +34,11 @@ function speed(bytesPerSecond: number): string {
 export function StartupGate({
   locale,
   children,
+  onRequiredModelsReady,
 }: {
   locale: Locale;
   children: ReactNode;
+  onRequiredModelsReady: (ready: boolean) => void;
 }) {
   const zh = locale === "zh";
   const [status, setStatus] = useState<ModelStatusReport | null>(null);
@@ -79,16 +81,19 @@ export function StartupGate({
     };
   }, [refresh]);
 
-  // Without a video engine the video weights cannot be used, so they must not
-  // block the first run or be pulled over the network.
+  // Require only models that have an installed engine capable of using them.
+  // Video must not block audio-only startup or trigger a 41 GB download.
   const engineReady = status?.engine_available ?? false;
   const blockedByEngine = (id: string) => id === "core_video" && !engineReady;
-  const missing = (status?.components ?? []).filter(
-    (c) => c.required && !c.ready && !blockedByEngine(c.id),
-  );
+  const required = (status?.components ?? []).filter((c) => c.required && !blockedByEngine(c.id));
+  const missing = required.filter((c) => !c.ready);
   const engineBlocked = (status?.components ?? []).filter(
     (c) => c.required && !c.ready && blockedByEngine(c.id),
   );
+  const requiredReady = !loading && required.length > 0 && missing.length === 0;
+  useEffect(() => {
+    onRequiredModelsReady(requiredReady);
+  }, [onRequiredModelsReady, requiredReady]);
   const missingBytes = missing.reduce((sum, c) => sum + c.size_bytes, 0);
   const percent =
     progress && progress.total_bytes > 0

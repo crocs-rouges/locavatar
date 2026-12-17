@@ -40,7 +40,7 @@ export function App() {
   const [endpoint, setEndpoint] = useState<string>(() => {
     return (
       localStorage.getItem("locavatar.endpoint") ??
-      (isTauriEnv() ? "http://127.0.0.1:8894" : "")
+      (isTauriEnv() ? (import.meta.env.MODE === "nvidia" ? "http://127.0.0.1:18894" : "http://127.0.0.1:8894") : "")
     );
   });
   const [modelRoot, setModelRoot] = useState<string>(() => {
@@ -76,6 +76,10 @@ export function App() {
   });
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [online, setOnline] = useState(false);
+  const [requiredModelsReady, setRequiredModelsReady] = useState(false);
+  const [startingEngine, setStartingEngine] = useState(false);
+  const [engineStartError, setEngineStartError] = useState<string | null>(null);
+  const [retryAttempt, setRetryAttempt] = useState(0);
 
   const [mossCatalog, setMossCatalog] = useState<MossVoiceCatalog | null>(null);
   const [activeVoice, setActiveVoice] = useState<string>(() => {
@@ -190,14 +194,22 @@ export function App() {
   // The backend lives on localhost and is owned by this app, so start it once
   // the model root is known instead of making the user click through Settings.
   const autoStarted = useRef(false);
+  const forceRetry = useRef(false);
   useEffect(() => {
-    if (!isTauriEnv() || autoStarted.current) return;
-    if (!platform || !modelRoot || online) return;
+    if (!isTauriEnv() || autoStarted.current || !requiredModelsReady || !modelRoot) return;
+    if (online && !forceRetry.current) return;
     autoStarted.current = true;
+    forceRetry.current = false;
+    setStartingEngine(true);
+    setEngineStartError(null);
     void getDefaultPaths()
       .then((defaults) =>
         startBackend({
-          engine_path: defaults?.engine_path ?? launcher.enginePath,
+          // Prefer a user-selected worker, but upgrade the legacy auto-saved defaults.
+          engine_path: !launcher.enginePath || launcher.enginePath === DEFAULT_LAUNCHER.enginePath ||
+            /[\\/]build[\\/]vidu_generate\.exe$/i.test(launcher.enginePath)
+              ? defaults?.engine_path ?? launcher.enginePath
+              : launcher.enginePath,
           model_root: modelRoot,
           // Absolute paths: the raw defaults are relative to the repo root and
           // do not resolve once the app runs from another working directory.
@@ -206,10 +218,18 @@ export function App() {
         }),
       )
       .then((st) => setEndpoint(st.endpoint))
-      .catch(() => {
-        autoStarted.current = false;
-      });
-  }, [online, modelRoot, platform, launcher]);
+      .catch((e: unknown) => {
+        setEngineStartError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => setStartingEngine(false));
+  }, [online, modelRoot, launcher, requiredModelsReady, retryAttempt]);
+
+  function retryLocalEngine() {
+    if (!requiredModelsReady || startingEngine) return;
+    autoStarted.current = false;
+    forceRetry.current = true;
+    setRetryAttempt((attempt) => attempt + 1);
+  }
 
   const voices: VoiceEntry[] = useMemo(() => {
     const localList = mossCatalog?.voices ?? [];
@@ -260,7 +280,7 @@ export function App() {
       : status?.phase || (locale === "zh" ? "准备中" : "Busy");
 
   return (
-    <StartupGate locale={locale}>
+    <StartupGate locale={locale} onRequiredModelsReady={setRequiredModelsReady}>
     <div className="demo-shell">
       {/* Minimal Web-Demo-style Top Bar (doubles as Tauri frameless title bar) */}
       <header
@@ -327,6 +347,17 @@ export function App() {
         <span className="bar-chip" data-state={chipState}>
           {chipText}
         </span>
+        {requiredModelsReady && !startingEngine && (engineStartError || status?.phase === "error") && (
+          <button
+            type="button"
+            className="demo-btn demo-btn-quiet"
+            title={engineStartError || status?.error || undefined}
+            data-engine-retry
+            onClick={retryLocalEngine}
+          >
+            {locale === "zh" ? "重试本地引擎" : "Retry local engine"}
+          </button>
+        )}
 
         {showWinControls && (
           <div className="bar-win-controls">
