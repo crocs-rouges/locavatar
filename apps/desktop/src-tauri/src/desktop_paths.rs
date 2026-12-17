@@ -75,6 +75,34 @@ pub(crate) fn model_root(
         can_download: true,
     })
 }
+pub(crate) fn work_root(normal: PathBuf, isolated_data: Option<&Path>) -> Result<PathBuf, String> {
+    let Some(data) = isolated_data else {
+        return Ok(normal);
+    };
+    let work = data.join("work");
+    for dir in [&work, &work.join("voices")] {
+        match std::fs::symlink_metadata(dir) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Ok(metadata) if is_plain_directory(&metadata) => (),
+            _ => return Err(format!("Unsafe isolated directory: {}", dir.display())),
+        }
+    }
+    Ok(work)
+}
+
+fn is_plain_directory(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_dir()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +195,44 @@ mod tests {
         let selected = model_root(overlay.clone(), Some(&saved_live), true).unwrap();
         assert_eq!(selected.path, overlay);
         assert!(!selected.can_download);
+    }
+    #[test]
+    fn isolated_work_ignores_normal_paths_but_rejects_a_file_at_voices() {
+        let temp = Sandbox::new();
+        let live = temp.create("live");
+        let isolated = temp.create("isolated");
+        assert_eq!(work_root(live.clone(), None).unwrap(), live);
+        assert_eq!(
+            work_root(live.clone(), Some(&isolated)).unwrap(),
+            isolated.join("work")
+        );
+        std::fs::create_dir(isolated.join("work")).unwrap();
+        std::fs::write(isolated.join("work/voices"), b"not a directory").unwrap();
+        assert!(work_root(live, Some(&isolated)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn isolated_work_or_voices_junction_cannot_redirect_to_live_data() {
+        for relative in ["work", "work/voices"] {
+            let temp = Sandbox::new();
+            let live = temp.create("live");
+            let isolated = temp.create("isolated");
+            let child = relative.split('/').fold(isolated.clone(), |p, name| p.join(name));
+            if relative != "work" {
+                std::fs::create_dir(isolated.join("work")).unwrap();
+            }
+            let result = std::process::Command::new("cmd.exe")
+                .args(["/c", "mklink", "/J"])
+                .arg(&child)
+                .arg(&live)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{:?}", result);
+            let rejected = work_root(live.clone(), Some(&isolated)).is_err();
+            std::fs::remove_dir(&child).unwrap();
+            assert!(live.exists());
+            assert!(rejected, "unexpectedly accepted junction at {relative}");
+        }
     }
 }

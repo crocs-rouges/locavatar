@@ -754,13 +754,24 @@ fn inspect_models(model_root: String) -> Vec<ModelComponentStatus> {
 
 // ---- Standalone MOSS TTS & Voice Cloning (Zero server required) ----
 
-async fn ensure_moss_loaded(
-    moss_state: &SharedMoss,
+fn standalone_voice_paths(
+    app: &tauri::AppHandle,
     model_root: &str,
     work_dir: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    if isolated_data_root().is_some() {
+        let model_root = selected_model_root(app, None)?.path;
+        let work = desktop_paths::work_root(PathBuf::new(), Some(&app_data_dir(app)?))?;
+        return Ok((resolve_moss_dir(&model_root.to_string_lossy()), work.join("voices")));
+    }
+    Ok((resolve_moss_dir(model_root), resolve_work_voices_dir(work_dir)))
+}
+
+async fn ensure_moss_loaded(
+    moss_state: &SharedMoss,
+    moss_dir: PathBuf,
+    voices_dir: PathBuf,
 ) -> Result<(), String> {
-    let moss_dir = resolve_moss_dir(model_root);
-    let voices_dir = resolve_work_voices_dir(work_dir);
 
     {
         let guard = moss_state.lock().await;
@@ -794,12 +805,12 @@ async fn ensure_moss_loaded(
 
 #[tauri::command]
 async fn moss_list_voices(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
 ) -> Result<MossVoiceCatalog, String> {
-    let moss_dir = resolve_moss_dir(&model_root);
-    let voices_dir = resolve_work_voices_dir(&work_dir);
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
     let model_exists = moss_weights_ready(&moss_dir);
 
     // If full engine is already loaded for the same paths, return its live voice list
@@ -851,13 +862,15 @@ async fn moss_list_voices(
 
 #[tauri::command]
 async fn moss_clone_draft(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
     audio_bytes: Vec<u8>,
 ) -> Result<CloneDraftResult, String> {
     let moss_arc = moss_state.inner().clone();
-    ensure_moss_loaded(&moss_arc, &model_root, &work_dir).await?;
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
+    ensure_moss_loaded(&moss_arc, moss_dir, voices_dir).await?;
 
     let stereo = tokio::task::spawn_blocking(move || decode_audio_to_stereo_48k(&audio_bytes))
         .await
@@ -889,6 +902,7 @@ async fn moss_clone_draft(
 
 #[tauri::command]
 async fn moss_preview_clone(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
@@ -896,7 +910,8 @@ async fn moss_preview_clone(
     text: String,
 ) -> Result<Vec<u8>, String> {
     let moss_arc = moss_state.inner().clone();
-    ensure_moss_loaded(&moss_arc, &model_root, &work_dir).await?;
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
+    ensure_moss_loaded(&moss_arc, moss_dir, voices_dir).await?;
 
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let mut guard = moss_arc.blocking_lock();
@@ -918,6 +933,7 @@ async fn moss_preview_clone(
 
 #[tauri::command]
 async fn moss_preview_voice(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
@@ -925,7 +941,8 @@ async fn moss_preview_voice(
     text: String,
 ) -> Result<Vec<u8>, String> {
     let moss_arc = moss_state.inner().clone();
-    ensure_moss_loaded(&moss_arc, &model_root, &work_dir).await?;
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
+    ensure_moss_loaded(&moss_arc, moss_dir, voices_dir).await?;
 
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
         let mut guard = moss_arc.blocking_lock();
@@ -942,6 +959,7 @@ async fn moss_preview_voice(
 
 #[tauri::command]
 async fn moss_save_clone(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
@@ -949,7 +967,8 @@ async fn moss_save_clone(
     name: String,
 ) -> Result<SaveCloneResult, String> {
     let moss_arc = moss_state.inner().clone();
-    ensure_moss_loaded(&moss_arc, &model_root, &work_dir).await?;
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
+    ensure_moss_loaded(&moss_arc, moss_dir, voices_dir).await?;
 
     let mut guard = moss_arc.lock().await;
     let Some((codes, _)) = guard.drafts.remove(&clone_id) else {
@@ -982,13 +1001,13 @@ async fn moss_save_clone(
 
 #[tauri::command]
 async fn moss_delete_voice(
+    app: tauri::AppHandle,
     moss_state: State<'_, SharedMoss>,
     model_root: String,
     work_dir: String,
     voice_id: String,
 ) -> Result<Vec<VoiceInfo>, String> {
-    let moss_dir = resolve_moss_dir(&model_root);
-    let voices_dir = resolve_work_voices_dir(&work_dir);
+    let (moss_dir, voices_dir) = standalone_voice_paths(&app, &model_root, &work_dir)?;
     let mut guard = moss_state.lock().await;
     let same_dir = guard.loaded_voices_dir.as_deref() == Some(voices_dir.as_path());
     if same_dir {
@@ -1034,11 +1053,12 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
     let port = args.port.unwrap_or(if is_nvidia_package(&app) { 18894 } else { 8894 });
     let endpoint = format!("http://127.0.0.1:{}", port);
     let model_root = selected_model_root(&app, Some(&args.model_root))?.path;
-    let work_dir = if isolated_data_root().is_some() {
-        app_data_dir(&app)?.join("work")
+    let isolated_data = if isolated_data_root().is_some() {
+        Some(app_data_dir(&app)?)
     } else {
-        PathBuf::from(&args.work_dir)
+        None
     };
+    let work_dir = desktop_paths::work_root(PathBuf::from(&args.work_dir), isolated_data.as_deref())?;
 
     {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
