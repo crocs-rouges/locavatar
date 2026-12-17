@@ -36,6 +36,7 @@ interface LiveWorkspaceProps {
   locale: Locale;
   status: ServerStatus | null;
   online: boolean;
+  videoAvailable?: boolean;
   voices: VoiceEntry[];
   activeVoice: string;
   mossReady: boolean;
@@ -44,15 +45,13 @@ interface LiveWorkspaceProps {
   onSelectLlmId: (id: string) => void;
   onSelectVoice: (voiceId: string) => Promise<void> | void;
   onRefreshVoices: () => void;
-  onRefreshStatus: () => void;
+  onRefreshStatus: () => Promise<void> | void;
 }
 
-function formatSizePresetLabel(preset: string, locale: Locale): string {
-  const m = preset.match(/^(\d+)x(\d+)$/i);
-  if (m) {
-    return locale === "zh" ? `短边 ${m[1]} ×${m[2]} 超分` : `Short ${m[1]} ×${m[2]} SR`;
-  }
-  return locale === "zh" ? `短边 ${preset} 原生` : `Short ${preset} native`;
+// The wire API encodes native short side and optional post-processing
+// in one preset. Keep them separate in the UI, gated by the live engine.
+function nativeSide(preset: string) {
+  return preset.replace(/x2$/, "");
 }
 
 export function LiveWorkspace({
@@ -63,6 +62,7 @@ export function LiveWorkspace({
   locale,
   status,
   online,
+  videoAvailable = true,
   voices,
   activeVoice,
   mossReady,
@@ -76,6 +76,7 @@ export function LiveWorkspace({
   const [size, setSize] = useState("288");
   const [fit, setFit] = useState<"pad" | "crop">("pad");
   const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [appliedFileName, setAppliedFileName] = useState("");
   const [previewThumb, setPreviewThumb] = useState<string | null>(null);
   const [defaultPosterUrl, setDefaultPosterUrl] = useState<string | null>(null);
   const [applyingPortrait, setApplyingPortrait] = useState(false);
@@ -154,8 +155,17 @@ export function LiveWorkspace({
     };
   }, [endpoint]);
 
-  const ready = online && status?.phase === "ready";
-  const canApply = online && (ready || status?.phase === "error");
+  const ready = online && status?.phase === "ready" && !applyingPortrait;
+  const canApply = online && !status?.busy && !requestingMic && callState === "idle" &&
+    (ready || status?.phase === "error");
+  const sizes = status?.sizes?.length ? status.sizes : ["288"];
+  const nativeSizes = sizes.filter((preset) => /^\d+$/.test(preset));
+  const nativeSize = nativeSide(size);
+  const upscaleCapable = videoAvailable && sizes.includes(nativeSize + "x2");
+  const hasUpscaler = sizes.some((preset) => preset.endsWith("x2"));
+  const upscale = size.endsWith("x2") && upscaleCapable;
+  const supported = sizes.includes(size) && (!size.endsWith("x2") || upscaleCapable);
+  const badPreview = Boolean(previewThumb && previewThumb === failedPreview);
   const localPoster = defaultPosterUrl ?? bundledPortrait;
   const serverPoster = (ready || (online && applyingPortrait))
     ? buildApiUrl(endpoint, "/api/avatar-live/poster" + "?revision=" + posterRevision)
@@ -173,18 +183,30 @@ export function LiveWorkspace({
     (status?.size !== undefined && size !== status.size) ||
     (status?.fit !== undefined && fit !== status.fit);
 
+  function resetPortraitDraft() {
+    if (applyingPortrait) return;
+    setSize(status?.size ?? "288");
+    setFit(status?.fit ?? "pad");
+    setPendingFile(null);
+    if (previewThumb) URL.revokeObjectURL(previewThumb);
+    setPreviewThumb(null);
+    setFailedPreview(null);
+  }
+
   async function handleApplyPortrait() {
+    if (!canApply || !hasPendingPortrait || applyingPortrait || !supported || badPreview) return;
     setApplyingPortrait(true);
     setErrorMsg(null);
     try {
       await updatePortrait(endpoint, { size, fit, file: pendingFile });
+      if (pendingFile) setAppliedFileName(pendingFile.name);
       setPendingFile(null);
       if (previewThumb) {
         URL.revokeObjectURL(previewThumb);
         setPreviewThumb(null);
       }
       setPosterRevision((n) => n + 1);
-      onRefreshStatus();
+      await onRefreshStatus();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
     } finally {
@@ -573,9 +595,9 @@ export function LiveWorkspace({
 
   async function sendText() {
     const text = draft.trim();
-    if (!text || pendingText.current !== null || sending || !online ||
+    if (!text || pendingText.current !== null || sending ||
         requestingMic || inputMode !== "text" || callState === "connecting" ||
-        status?.phase !== "ready" || composing.current) return;
+        !ready || composing.current) return;
     if (Array.from(text).length > 2000) {
       setErrorMsg(locale === "zh" ? "每条消息最多 2000 个字符。" : "Enter at most 2000 characters.");
       return;
@@ -654,6 +676,7 @@ export function LiveWorkspace({
       };
 
   const stageLabel = (() => {
+    if (applyingPortrait) return zh ? "正在应用形象设置" : "Applying changes";
     if (!online) return locale === "zh" ? "等待本地服务" : "Engine Offline";
     if (callState === "connecting") return zh ? "正在连接" : "Connecting";
     const key = callState === "connected" ? livePhase : status?.phase ?? "ready";
@@ -666,7 +689,7 @@ export function LiveWorkspace({
       loading: "正在加载模型",
       generating_idle: "正在生成待机动作",
       generating_intro: "正在生成自我介绍",
-      ready: "等待开始对话",
+      ready: "可以对话",
       connecting: "正在连接",
       idle: "等你开口",
       listening: "正在听",
@@ -729,7 +752,7 @@ export function LiveWorkspace({
                 {locale === "zh" ? "数字人形象" : "Avatar Portrait"}
               </span>
               <span className="hint">
-                {avatarDimsHint || formatSizePresetLabel(size, locale)}
+                {ready ? avatarDimsHint : ""}
               </span>
             </button>
 
@@ -738,7 +761,7 @@ export function LiveWorkspace({
                 <div className="demo-portrait-row">
                   <div
                     className="demo-portrait-thumb"
-                    onClick={() => fileInputRef.current?.click()}
+                    onClick={() => !applyingPortrait && fileInputRef.current?.click()}
                     title={t(locale, "changePortrait")}
                   >
                     <img src={thumbnailUrl} alt="Portrait" onError={() => markBrokenPoster(thumbnailUrl)} />
@@ -781,7 +804,8 @@ export function LiveWorkspace({
                       <button
                         type="button"
                         className="demo-btn demo-btn-primary"
-                        disabled={!canApply || !hasPendingPortrait || applyingPortrait || callState !== "idle" || Boolean(previewThumb && previewThumb === failedPreview)}
+                        data-apply-portrait
+                        disabled={!canApply || !hasPendingPortrait || applyingPortrait || !supported || badPreview}
                         onClick={() => void handleApplyPortrait()}
                       >
                         <span>
@@ -795,28 +819,28 @@ export function LiveWorkspace({
                         </span>
                       </button>
                     </div>
-                    <p className="demo-note">
-                      {pendingFile
-                        ? pendingFile.name
-                        : locale === "zh"
-                          ? "默认形象，建议竖向人像。"
-                          : "Default portrait. Vertical works best."}
+                    <p className={badPreview ? "demo-note demo-error" : "demo-note"} style={{overflowWrap:"anywhere"}}>
+                      {badPreview
+                        ? (zh ? "无法读取图片，请重新选择。" : "Cannot read image. Choose another.")
+                        : pendingFile?.name || appliedFileName || (zh ? "建议使用竖向人像。" : "Vertical portraits work best.")}
                     </p>
                   </div>
                 </div>
 
                 <div className="demo-field-row" style={{ marginTop: 10 }}>
                   <label className="demo-field">
-                    <span>{locale === "zh" ? "分辨率（短边）" : "Size (short side)"}</span>
+                    <span>{zh ? "推理短边" : "Native short side"}</span>
                     <select
-                      value={size}
-                      disabled={applyingPortrait}
-                      onChange={(e) => setSize(e.target.value)}
+                      data-native-size
+                      value={nativeSize}
+                      disabled={applyingPortrait || !online || !status}
+                      onChange={(e) => {
+                        const next = e.target.value;
+                        setSize(upscale && sizes.includes(next + "x2") ? next + "x2" : next);
+                      }}
                     >
-                      {(status?.sizes ?? ["288"]).map((s) => (
-                        <option key={s} value={s}>
-                          {formatSizePresetLabel(s, locale)}
-                        </option>
+                      {nativeSizes.map((side) => (
+                        <option key={side} value={side}>{side} px</option>
                       ))}
                     </select>
                   </label>
@@ -844,11 +868,42 @@ export function LiveWorkspace({
                   </div>
                 </div>
 
-                <p className="demo-note" style={{ marginTop: 8 }}>
-                  {locale === "zh"
-                    ? `等比缩放并 32 对齐，输出 ${outputText}。`
-                    : `Scaled & 32-aligned, output ${outputText}.`}
-                </p>
+                <div className="portrait-output">
+                  <label>
+                    <input type="checkbox" data-upscale checked={upscale}
+                      disabled={!online || !status || applyingPortrait || !upscaleCapable}
+                      onChange={(e) => setSize(e.target.checked ? nativeSize + "x2" : nativeSize)}
+                    />
+                    {zh ? "2× 超分" : "2× SR"}
+                  </label>
+                  <span data-current-output>{zh ? "实际输出 " : "Output "}{outputText}</span>
+                </div>
+                {online && status && !upscaleCapable && (
+                  <p className="demo-note">
+                    {!videoAvailable
+                      ? (zh ? "未检测到视频引擎" : "No video engine detected")
+                      : hasUpscaler
+                        ? (zh ? "此推理尺寸不支持 2×" : "2× unavailable at this size")
+                        : (zh ? "NanoVSR 未安装 · 使用原生输出" : "NanoVSR not installed · native output")}
+                  </p>
+                )}
+                {hasPendingPortrait && !applyingPortrait && (
+                  <div className="portrait-pending">
+                    <button type="button" data-reset-portrait className="demo-btn demo-btn-quiet"
+                      onClick={resetPortraitDraft}>
+                      {zh ? "撤销更改" : "Discard"}
+                    </button>
+                    {!badPreview && (
+                      <p className="demo-note" role="status">
+                        {zh ? "待应用：" : "Pending: "}{nativeSize} px · {upscale ? "2×" : (zh ? "原生" : "Native")}
+                        {" · "}{fit === "crop" ? (zh ? "居中裁剪" : "Crop") : (zh ? "镜像模糊" : "Mirror blur")}
+                        {" · "}{callState !== "idle" || requestingMic || status?.busy
+                          ? (zh ? "请先结束对话" : "End the call first")
+                          : (zh ? "应用可能重载引擎" : "May reload the engine")}
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </section>

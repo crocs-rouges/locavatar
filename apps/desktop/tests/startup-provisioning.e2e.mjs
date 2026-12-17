@@ -22,8 +22,11 @@ function installTauriFixture() {
     present: q.get('present') === '1',
     fail: q.get('fail') === '1',
     engine: q.get('engine') !== '0',
-    statusCalls: 0, pathsCalls: 0, starts: 0,
+    statusCalls: 0, pathsCalls: 0, starts: 0, micRequests: 0, messages: [], applied: [],
+    sizes: q.has('nano') ? ['288','384','512','288x2','384x2'] : ['288','384','512'],
+    size: '288', fit: 'pad',
   };
+  if (q.has('customWork')) localStorage.setItem('locavatar.launcher', JSON.stringify({workDir:'D:/isolated-work'}));
   const listeners = new Map(), callbacks = new Map();
   let next = 0;
   window.__TAURI_INTERNALS__ = {
@@ -39,13 +42,23 @@ function installTauriFixture() {
           return {os:'windows',arch:'x64',gpu_summary:'test',recommended_backend:'Local',disk_free_bytes:100,disk_total_bytes:200};
         case 'models_status':
           x.statusCalls++;
+          if (q.has('hold') && !x.released) await new Promise(r => { x.release = () => {x.released = true; r();}; });
+          if (q.has('checkFail') && x.statusCalls === 1) throw new Error('Test unavailable manifest');
           return {root:'fixture-models',total_bytes:10,present_bytes:x.present?(x.engine?10:5):0,
             ready:x.present && x.engine,engine_available:x.engine,components:[
               {id:'core_video',label:'Fixture video',required:true,size_bytes:5,present_bytes:x.present&&x.engine?5:0,files_done:x.present&&x.engine?1:0,files_total:1,ready:x.present&&x.engine},
               {id:'audio',label:'Fixture audio',required:true,size_bytes:5,present_bytes:x.present?5:0,files_done:x.present?1:0,files_total:1,ready:x.present},
             ]};
+        case 'models_download':
+          x.downloaded = args.components;
+          return;
+        case 'models_cancel':
+          x.cancelled = true;
+          callbacks.get(listeners.get('models:finished'))({event:'models:finished',payload:{ok:false,error:'cancelled'}});
+          return;
         case 'start_backend':
           x.starts++;
+          x.workDir = args.args.work_dir;
           if (x.fail) { x.fail=false; throw new Error('Fixture engine failed to start'); }
           return {running:true,endpoint:location.origin,pid:0};
         case 'get_default_poster': return [];
@@ -57,9 +70,37 @@ function installTauriFixture() {
   };
   // All backend requests stay inside this isolated fixture. Never touch the
   // live installed app on port 18894, even though the production UI references it.
+  Object.defineProperty(navigator, 'mediaDevices', {value: {getUserMedia: async () => {
+    x.micRequests++;
+    throw new DOMException('Microphone unavailable', 'NotFoundError');
+  }}});
+  window.WebSocket = class {
+    static OPEN = 1;
+    constructor() {
+      this.readyState = 0;
+      queueMicrotask(() => { this.readyState = 1; this.onopen?.(); });
+    }
+    send(s) { x.messages.push(JSON.parse(s)); }
+    close() { this.readyState = 3; }
+  };
   const nativeFetch = window.fetch.bind(window);
   window.fetch = (input, init) => {
     const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+    if (x.starts && q.has('respond')) {
+      if (url.pathname.endsWith('/portrait')) {
+        x.size = init.body.get('size');
+        x.fit = init.body.get('fit');
+        x.applied.push({size:x.size,fit:x.fit});
+        return Promise.resolve(Response.json({phase:'ready',size:x.size,fit:x.fit}));
+      }
+      if (url.pathname.endsWith('/status')) {
+        const scale = x.size.endsWith('x2') ? 2 : 1;
+        return Promise.resolve(Response.json({
+          phase:'ready',busy:false,size:x.size,sizes:x.sizes,fit:x.fit,voices:[],voice:'',
+          avatar_width:288,avatar_height:512,output_width:288*scale,output_height:512*scale
+        }));
+      }
+    }
     if (url.pathname.startsWith('/api/avatar-live/')) return Promise.resolve(new Response(null,{status:503}));
     return nativeFetch(input,init);
   };
@@ -71,7 +112,7 @@ function installTauriFixture() {
   };
 }
 
-test('desktop does not start early, starts once when model setup ends, and can retry a startup error', async () => {
+test('desktop provisioning, retry, portrait drafts, explicit SR and text without microphone', async () => {
   const dist = resolve('dist');
   await fs.access(join(dist,'index.html'));
   const contentType = {'.html':'text/html','.js':'text/javascript','.css':'text/css','.png':'image/png','.svg':'image/svg+xml'};
@@ -105,16 +146,21 @@ test('desktop does not start early, starts once when model setup ends, and can r
       });
     }
     async function value(expression) {
-      const v = await cdp('Runtime.evaluate',{expression,returnByValue:true});
+      const v = await cdp('Runtime.evaluate',{expression,returnByValue:true,userGesture:true});
       if (v.exceptionDetails) throw new Error(v.exceptionDetails.text);
       return v.result.value;
     }
     await cdp('Page.enable');
     await cdp('Page.addScriptToEvaluateOnNewDocument',{source:'('+installTauriFixture.toString()+')()'});
-    await cdp('Page.navigate',{url:origin+'/?present=0'});
+    await cdp('Page.navigate',{url:origin+'/?present=0&hold'});
+    await until(() => value('typeof window.fixture?.release === "function"'), 'pending scan');
+    assert.equal(await value('document.querySelector(".live-layout") === null'),true,'must not show live controls during a pending scan');
+    assert.match(await value('document.body.innerText'), /正在检查模型/);
+    await value('fixture.release()');
     await until(() => value('window.fixture?.statusCalls && window.fixture?.pathsCalls'), 'missing-model state');
     await sleep(300);
     assert.equal(await value('fixture.starts'),0,'must not start before downloading required models');
+    assert.doesNotMatch(await value('document.body.innerText'), /仅语音组件|Speech only/);
     await value('fixture.complete()');
     await until(() => value('fixture.starts===1'), 'one start after completion');
     await value('fixture.complete()');
@@ -126,6 +172,61 @@ test('desktop does not start early, starts once when model setup ends, and can r
     await until(() => value('fixture.starts===2'), 'explicit retry');
     await sleep(300);
     assert.equal(await value('fixture.starts'),2,'manual retry must not loop');
+
+    await cdp('Page.navigate',{url:origin+'/?present=0&engine=0'});
+    await until(() => value('location.search.includes("engine=0") && window.fixture?.statusCalls && document.body.innerText.includes("推理引擎")'), 'missing engine');
+    assert.equal(await value('fixture.starts'),0);
+    assert.doesNotMatch(await value('document.body.innerText'), /Fixture video/);
+    await value('document.querySelector(".startup-actions .lc-btn-primary").click()');
+    await until(() => value('fixture.downloaded?.length===1'), 'only missing supported models requested');
+    assert.deepEqual(await value('fixture.downloaded'),['audio']);
+    await value('[...document.querySelectorAll(".startup-actions button")].find(b => b.textContent === "取消").click()');
+    await until(() => value('fixture.cancelled && document.body.innerText.includes("cancelled")'), 'cancel returns to setup');
+    assert.equal(await value('fixture.starts'),0);
+
+    await cdp('Page.navigate',{url:origin+'/?present=1&checkFail&respond'});
+    await until(() => value('document.querySelector("[data-retry-scan]") !== null'), 'failed scan, no engine');
+    assert.equal(await value('fixture.starts'),0);
+    await value('document.querySelector("[data-retry-scan]").click()');
+    await until(() => value('document.querySelector("[data-upscale]")?.disabled && !document.querySelector("form input")?.disabled'), 'ready but no upscaler');
+    assert.match(await value('document.body.innerText'), /NanoVSR 未安装/);
+    assert.equal(await value('fixture.micRequests'),0);
+    await value('document.querySelector("[aria-label=输入方式] button:last-child").click()');
+    await until(() => value('fixture.micRequests===1 && document.querySelector("form input") !== null'), 'no microphone returns to text');
+
+    await cdp('Page.navigate',{url:origin+'/?present=1&respond&nano&customWork'});
+    await until(() => value('location.search.includes("nano") && document.querySelector("[data-upscale]")?.disabled===false'), 'optional SR available');
+    assert.equal(await value('fixture.workDir'), 'D:/isolated-work', 'start engine in the chosen work directory');
+    assert.deepEqual(await value('Array.from(document.querySelector("[data-native-size]").options,o=>o.value)'), ['288','384','512']);
+    assert.equal(await value('document.querySelector("[data-upscale]").checked'),false);
+    assert.equal(await value('document.querySelector("[data-apply-portrait]").disabled'),true);
+    await value('document.querySelector("[data-upscale]").click()');
+    await until(() => value('document.querySelector("[data-apply-portrait]").disabled === false'), 'pending change');
+    assert.match(await value('document.querySelector("[data-current-output]").innerText'), /288 × 512/);
+    assert.match(await value('document.body.innerText'), /待应用.*2×.*重载/);
+    await value('document.querySelector("[data-reset-portrait]").click()');
+    await until(() => value('!document.querySelector("[data-upscale]").checked && document.querySelector("[data-apply-portrait]").disabled'), 'discard settings without reload');
+    await value('document.querySelector("[data-upscale]").click()');
+    assert.deepEqual(await value('fixture.applied'),[]);
+    await value('document.querySelector("[data-apply-portrait]").click()');
+    await until(() => value('document.querySelector("[data-current-output]").innerText.includes("576 × 1024")'), 'actual output after apply');
+    assert.deepEqual(await value('fixture.applied'),[{size:'288x2',fit:'pad'}]);
+    assert.equal(await value('document.querySelector("[data-apply-portrait]").disabled'),true);
+    await value('const select = document.querySelector("[data-native-size]"); select.value="512"; select.dispatchEvent(new Event("change",{bubbles:true}))');
+    await until(() => value('document.querySelector("[data-upscale]").disabled && !document.querySelector("[data-upscale]").checked'), 'unsupported native preset forces native only');
+    await value('document.querySelector("[data-reset-portrait]").click()');
+    await value('const fileInput = document.querySelector("input[type=file]"); const dt = new DataTransfer(); dt.items.add(new File(["invalid"],"bad.png",{type:"image/png"})); fileInput.files = dt.files; fileInput.dispatchEvent(new Event("change",{bubbles:true}))');
+    await until(() => value('document.body.innerText.includes("无法读取图片") && document.querySelector("[data-apply-portrait]").disabled'), 'invalid thumbnail never submitted');
+    await value('document.querySelector("[data-reset-portrait]").click()');
+    await until(() => value('!document.body.innerText.includes("无法读取图片") && document.querySelector("[data-upscale]").checked'), 'clear invalid image');
+    await value('document.querySelector("[data-upscale]").click()');
+    await value('document.querySelector("form input").focus()');
+    await cdp('Input.insertText',{text:'你好'});
+    await cdp('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13});
+    await until(() => value('fixture.messages.some(m=>m.type==="text" && m.text==="你好")'), 'keyboard submission');
+    assert.equal(await value('fixture.micRequests'),0,'text must not acquire microphone');
+    assert.equal(await value('document.querySelector("[data-apply-portrait]").disabled'),true,'do not interrupt active session');
+    assert.equal(await value('fixture.starts'),1);
     await cdp('Page.navigate',{url:origin+'/?present=1&engine=0'});
     await until(() => value('window.fixture?.engine === false && window.fixture.starts === 1'), 'speech starts without a video engine or video model');
     assert.equal(await value('document.querySelector(".startup-gate") === null'),true,'missing unusable video weights must not block speech');

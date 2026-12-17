@@ -379,6 +379,36 @@ details.demo-log > summary .accent-icon {
   gap: 10px;
 }
 
+.portrait-pending {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+.portrait-pending button {
+  flex: none;
+  order: 1;
+  margin-left: auto;
+}
+.portrait-output {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin: 8px 0 4px;
+  font: var(--lc-font-caption);
+  color: var(--lc-text-secondary);
+}
+.portrait-output label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.portrait-output input {
+  margin: 0;
+  accent-color: var(--lc-accent);
+}
+
 .demo-voice-row {
   display: flex;
   gap: 6px;
@@ -1252,7 +1282,26 @@ details.demo-log > summary .headline {
 /* First-run model provisioning gate                                 */
 /* ---------------------------------------------------------------- */
 
+.deferred-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.deferred-shell > .demo-shell {
+  min-height: 0;
+  flex: 1;
+}
+.deferred-models {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--lc-space-md);
+  padding: 6px;
+  background: var(--lc-surface-muted);
+  font: var(--lc-font-caption);
+}
 .startup-gate {
+  overflow-y: auto;
   position: fixed;
   inset: 0;
   z-index: 60;
@@ -1393,6 +1442,7 @@ details.demo-log > summary .headline {
 
 .startup-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--lc-space-sm);
 }

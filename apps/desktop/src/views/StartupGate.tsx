@@ -35,10 +35,12 @@ export function StartupGate({
   locale,
   children,
   onRequiredModelsReady,
+  onVideoEngineAvailable,
 }: {
   locale: Locale;
   children: ReactNode;
   onRequiredModelsReady: (ready: boolean) => void;
+  onVideoEngineAvailable: (available: boolean) => void;
 }) {
   const zh = locale === "zh";
   const [status, setStatus] = useState<ModelStatusReport | null>(null);
@@ -83,7 +85,7 @@ export function StartupGate({
 
   // Require only models that have an installed engine capable of using them.
   // Video must not block audio-only startup or trigger a 41 GB download.
-  const engineReady = status?.engine_available ?? false;
+  const engineReady = !isTauriEnv() || status?.engine_available === true;
   const blockedByEngine = (id: string) => id === "core_video" && !engineReady;
   const required = (status?.components ?? []).filter((c) => c.required && !blockedByEngine(c.id));
   const missing = required.filter((c) => !c.ready);
@@ -93,8 +95,9 @@ export function StartupGate({
   const requiredReady = !loading && required.length > 0 && missing.length === 0;
   useEffect(() => {
     onRequiredModelsReady(requiredReady);
-  }, [onRequiredModelsReady, requiredReady]);
-  const missingBytes = missing.reduce((sum, c) => sum + c.size_bytes, 0);
+    onVideoEngineAvailable(engineReady);
+  }, [onRequiredModelsReady, onVideoEngineAvailable, requiredReady, engineReady]);
+  const missingBytes = missing.reduce((sum, c) => sum + Math.max(0, c.size_bytes - c.present_bytes), 0);
   const percent =
     progress && progress.total_bytes > 0
       ? Math.min(100, (progress.downloaded_bytes / progress.total_bytes) * 100)
@@ -108,23 +111,62 @@ export function StartupGate({
     : "…";
 
   const begin = async () => {
-    if (!status) return;
+    if (!status || busy || !missing.length) return;
+    setProgress(null);
     setError(null);
     setBusy(true);
     try {
-      await startModelDownload(
-        status.components
-          .filter((c) => c.required && !blockedByEngine(c.id))
-          .map((c) => c.id),
-      );
+      await startModelDownload(missing.map((c) => c.id));
     } catch (e) {
       setBusy(false);
       setError(String(e));
     }
   };
 
-  if (shouldPassThrough(skipped, loading, status, missing.length === 0))
-    return <>{children}</>;
+  if (!isTauriEnv() || requiredReady) return <>{children}</>;
+  if (skipped) {
+    return (
+      <div className="deferred-shell">
+        <div className="deferred-models">
+          <span>{zh ? "模型检查未完成" : "Model setup incomplete"}</span>
+          <button type="button" className="lc-btn-secondary" onClick={() => {
+            setSkipped(false);
+            setLoading(true);
+            void refresh();
+          }}>
+            {zh ? "继续检查" : "Resume setup"}
+          </button>
+        </div>
+        {children}
+      </div>
+    );
+  }
+  if (loading || !status || required.length === 0) {
+    return (
+      <div className="startup-gate">
+        <div className="startup-card" role={loading ? "status" : "alert"}>
+          <div className="startup-title">
+            {loading
+              ? (zh ? "正在检查模型文件…" : "Checking model files…")
+              : (zh ? "无法读取模型清单" : "Cannot read the model manifest")}
+          </div>
+          {!loading && (
+            <div className="startup-actions">
+              <button type="button" className="lc-btn-secondary" onClick={() => setSkipped(true)}>
+                {zh ? "稍后" : "Later"}
+              </button>
+              <button type="button" data-retry-scan className="lc-btn-primary" onClick={() => {
+                setLoading(true);
+                void refresh();
+              }}>
+                {zh ? "重新检查" : "Retry scan"}
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="startup-gate">
@@ -146,6 +188,7 @@ export function StartupGate({
           <button
             type="button"
             className="lc-icon-btn"
+            disabled={busy}
             title={zh ? "稍后设置" : "Later"}
             onClick={() => setSkipped(true)}
           >
@@ -188,16 +231,14 @@ export function StartupGate({
         </div>
 
         <div className="startup-list">
-          {(status?.components ?? [])
-            .filter((c) => c.required)
-            .map((c) => (
+          {required.map((c) => (
               <div className="startup-row" key={c.id}>
                 <span
                   className={`startup-dot ${c.ready ? "is-ready" : "is-missing"}`}
                 />
                 <span className="startup-row-name">{c.label}</span>
                 <span className="startup-row-size">
-                  {c.ready ? "✓" : gb(c.size_bytes)}
+                  {c.ready ? "✓" : gb(Math.max(0, c.size_bytes - c.present_bytes))}
                 </span>
               </div>
             ))}
@@ -239,6 +280,7 @@ export function StartupGate({
           <button
             type="button"
             className="lc-btn-secondary"
+            disabled={busy}
             onClick={() => setSkipped(true)}
           >
             {zh ? "稍后" : "Later"}
@@ -248,33 +290,21 @@ export function StartupGate({
               type="button"
               className="lc-btn-secondary"
               onClick={() => {
-                void cancelModelDownload();
+                void cancelModelDownload().catch((e) => setError(String(e)));
               }}
             >
               {zh ? "取消" : "Cancel"}
             </button>
           ) : null}
-          <button
-            type="button"
-            className="lc-btn-secondary"
-            disabled={busy}
-            title={
-              zh
-                ? "只安装语音合成 / 识别 / 检测，约 1 GB"
-                : "Install only the speech components (~1 GB)"
-            }
-            onClick={() => {
-              if (!status) return;
+          {!busy && (
+            <button type="button" className="lc-btn-secondary" data-retry-scan onClick={() => {
               setError(null);
-              setBusy(true);
-              void startModelDownload(["audio", "docs"]).catch((e) => {
-                setBusy(false);
-                setError(String(e));
-              });
-            }}
-          >
-            {zh ? "仅语音组件" : "Speech only"}
-          </button>
+              setLoading(true);
+              void refresh();
+            }}>
+              {zh ? "重新检查" : "Rescan"}
+            </button>
+          )}
           <button
             type="button"
             className="lc-btn-primary"
@@ -294,15 +324,4 @@ export function StartupGate({
       </div>
     </div>
   );
-}
-
-function shouldPassThrough(
-  skipped: boolean,
-  loading: boolean,
-  status: ModelStatusReport | null,
-  provisioned: boolean,
-): boolean {
-  // `status.ready` still counts engine-only components; provisioned is what the
-  // gate needs: every required component that this machine can actually use.
-  return skipped || loading || status === null || provisioned;
 }

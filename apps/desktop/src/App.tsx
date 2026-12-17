@@ -77,6 +77,7 @@ export function App() {
   const [status, setStatus] = useState<ServerStatus | null>(null);
   const [online, setOnline] = useState(false);
   const [requiredModelsReady, setRequiredModelsReady] = useState(false);
+  const [videoAvailable, setVideoAvailable] = useState(true);
   const [startingEngine, setStartingEngine] = useState(false);
   const [engineStartError, setEngineStartError] = useState<string | null>(null);
   const [retryAttempt, setRetryAttempt] = useState(0);
@@ -214,7 +215,9 @@ export function App() {
           // Absolute paths: the raw defaults are relative to the repo root and
           // do not resolve once the app runs from another working directory.
           image_path: defaults?.image_path ?? launcher.imagePath,
-          work_dir: defaults?.work_dir ?? launcher.workDir,
+          work_dir: launcher.workDir.trim() && launcher.workDir !== DEFAULT_LAUNCHER.workDir
+            ? launcher.workDir
+            : defaults?.work_dir ?? launcher.workDir,
         }),
       )
       .then((st) => setEndpoint(st.endpoint))
@@ -262,25 +265,22 @@ export function App() {
   );
 
   const showWinControls = isTauriEnv() && platform.os !== "macos";
-  const chipState = !online
-    ? "idle"
-    : status?.phase === "error"
-      ? "error"
-      : status?.phase === "ready"
-        ? "live"
-        : "busy";
-  const chipText = !online
-    ? locale === "zh"
-      ? "本地待命"
-      : "Standby"
-    : status?.phase === "ready"
-      ? locale === "zh"
-        ? "等待开始对话"
-        : "Ready"
-      : status?.phase || (locale === "zh" ? "准备中" : "Busy");
+  const zh = locale === "zh";
+  const engineError = (online && status?.phase === "error") || (!online && Boolean(engineStartError));
+  const ready = online && status?.phase === "ready";
+  const preparing = startingEngine || (online && !ready) ||
+    (requiredModelsReady && autoStarted.current && !online);
+  const chipState = engineError ? "error" : ready ? "live" : preparing ? "busy" : "idle";
+  const chipText = engineError
+    ? (zh ? "引擎启动失败" : "Engine failed")
+    : ready
+      ? videoAvailable ? (zh ? "可以对话" : "Ready to chat") : (zh ? "语音可用 · 无视频引擎" : "Audio only · no video engine")
+      : preparing
+        ? (zh ? "正在准备引擎" : "Preparing engine")
+        : (zh ? "本地待命" : "Standby");
 
   return (
-    <StartupGate locale={locale} onRequiredModelsReady={setRequiredModelsReady}>
+    <StartupGate locale={locale} onRequiredModelsReady={setRequiredModelsReady} onVideoEngineAvailable={setVideoAvailable}>
     <div className="demo-shell">
       {/* Minimal Web-Demo-style Top Bar (doubles as Tauri frameless title bar) */}
       <header
@@ -347,7 +347,7 @@ export function App() {
         <span className="bar-chip" data-state={chipState}>
           {chipText}
         </span>
-        {requiredModelsReady && !startingEngine && (engineStartError || status?.phase === "error") && (
+        {requiredModelsReady && !startingEngine && engineError && (
           <button
             type="button"
             className="demo-btn demo-btn-quiet"
@@ -399,6 +399,7 @@ export function App() {
           locale={locale}
           status={status}
           online={online}
+          videoAvailable={videoAvailable}
           voices={voices}
           activeVoice={effectiveVoice}
           mossReady={mossReady}
@@ -407,7 +408,7 @@ export function App() {
           onSelectLlmId={setSelectedLlmId}
           onSelectVoice={handleSelectVoice}
           onRefreshVoices={() => void refreshLocalVoices()}
-          onRefreshStatus={() => void refreshStatus()}
+          onRefreshStatus={refreshStatus}
         />
       </main>
 
