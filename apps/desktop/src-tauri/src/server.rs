@@ -315,36 +315,7 @@ impl NativeEngineState {
             }
         }
 
-        let mut merged_rgb = Vec::new();
-        let mut merged_pcm = Vec::new();
-        for (idx, (rgbs, pcms)) in clips.iter().enumerate() {
-            let body_end = rgbs.len().saturating_sub(CROSSFADE_FRAMES);
-            for f in CROSSFADE_FRAMES..body_end {
-                merged_rgb.push(rgbs[f].clone());
-                merged_pcm.push(pcms[f].clone());
-            }
-            let next_clip = &clips[(idx + 1) % clips.len()];
-            for k in 0..CROSSFADE_FRAMES {
-                let alpha = (k + 1) as f32 / (CROSSFADE_FRAMES + 1) as f32;
-                let tail = &rgbs[body_end + k];
-                let head = &next_clip.0[k];
-                let mut blended = vec![0u8; tail.len()];
-                for i in 0..tail.len() {
-                    blended[i] = ((1.0 - alpha) * (tail[i] as f32) + alpha * (head[i] as f32))
-                        .round()
-                        .clamp(0.0, 255.0) as u8;
-                }
-                merged_rgb.push(blended);
-                merged_pcm.push(vec![0u8; frame_pcm_bytes]);
-            }
-        }
-
-        Ok(RenderedClip {
-            width,
-            height,
-            frames_rgb: merged_rgb,
-            frames_pcm: merged_pcm,
-        })
+        Ok(merge_idle_clips(clips, width, height))
     }
 
     pub async fn status_snapshot(&self) -> StatusSnapshot {
@@ -382,6 +353,48 @@ impl NativeEngineState {
             voice,
             server_clock_ms: now_ms,
         }
+    }
+}
+
+fn merge_idle_clips(
+    mut clips: Vec<(Vec<Vec<u8>>, Vec<Vec<u8>>)>,
+    width: u32,
+    height: u32,
+) -> RenderedClip {
+    let frame_pcm_bytes = 8000usize;
+    let mut merged_rgb = Vec::new();
+    let mut merged_pcm = Vec::new();
+    for idx in 0..clips.len() {
+        let (rgbs, pcms) = &mut clips[idx];
+        let body_end = rgbs.len().saturating_sub(CROSSFADE_FRAMES);
+        for f in CROSSFADE_FRAMES..body_end {
+            // Only the untouched head and tail participate in the blend.
+            // Transfer the body buffers directly instead of cloning every frame.
+            merged_rgb.push(std::mem::take(&mut rgbs[f]));
+            merged_pcm.push(std::mem::take(&mut pcms[f]));
+        }
+        let rgbs = &clips[idx].0;
+        let next_clip = &clips[(idx + 1) % clips.len()];
+        for k in 0..CROSSFADE_FRAMES {
+            let alpha = (k + 1) as f32 / (CROSSFADE_FRAMES + 1) as f32;
+            let tail = &rgbs[body_end + k];
+            let head = &next_clip.0[k];
+            let mut blended = vec![0u8; tail.len()];
+            for i in 0..tail.len() {
+                blended[i] = ((1.0 - alpha) * (tail[i] as f32) + alpha * (head[i] as f32))
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+            merged_rgb.push(blended);
+            merged_pcm.push(vec![0u8; frame_pcm_bytes]);
+        }
+    }
+
+    RenderedClip {
+        width,
+        height,
+        frames_rgb: merged_rgb,
+        frames_pcm: merged_pcm,
     }
 }
 
@@ -1556,5 +1569,73 @@ mod portrait_regressions {
         *st.worker.lock().await = None;
         task.abort();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn idle_merge_keeps_frames_and_reuses_body_allocations() {
+        check_idle_merge(4, 8, 13);
+    }
+
+    #[test]
+    #[ignore = "manual 288x512 and 576x1024 CPU memory benchmark"]
+    fn benchmark_idle_stitch() {
+        for (w, h) in [(288, 512), (576, 1024)] {
+            check_idle_merge(w, h, 72);
+        }
+    }
+
+    fn check_idle_merge(width: u32, height: u32, count: usize) {
+        let bytes = (width * height * 3) as usize;
+        let mut clips = Vec::new();
+        let mut retained = Vec::new();
+        for clip in 0..3 {
+            let mut rgb = Vec::new();
+            let mut pcm = Vec::new();
+            for i in 0..count {
+                let tag = (clip * count + i) as u8;
+                let frame = vec![tag; bytes];
+                let sound = vec![tag; 8000];
+                if (CROSSFADE_FRAMES..count - CROSSFADE_FRAMES).contains(&i) {
+                    retained.push((frame.as_ptr(), sound.as_ptr()));
+                }
+                rgb.push(frame);
+                pcm.push(sound);
+            }
+            clips.push((rgb, pcm));
+        }
+        let start = Instant::now();
+        let merged = merge_idle_clips(clips, width, height);
+        let elapsed = start.elapsed();
+        let mut body = 0;
+        let mut moved = 0;
+        let mut hash = Sha256::new();
+        let span = count - CROSSFADE_FRAMES;
+        assert_eq!(merged.frames_rgb.len(), 3 * span);
+        assert_eq!(merged.frames_pcm.len(), 3 * span);
+        for j in 0..3 * span {
+            let (clip, f) = (j / span, j % span);
+            let rgb = &merged.frames_rgb[j];
+            let sound = &merged.frames_pcm[j];
+            hash.update(rgb);
+            hash.update(sound);
+            if f < span - CROSSFADE_FRAMES {
+                let tag = (clip * count + CROSSFADE_FRAMES + f) as u8;
+                assert!(rgb.iter().all(|&v| v == tag));
+                assert!(sound.iter().all(|&v| v == tag));
+                moved += usize::from(retained[body] == (rgb.as_ptr(), sound.as_ptr()));
+                body += 1;
+            } else {
+                let k = f - (span - CROSSFADE_FRAMES);
+                let alpha = (k + 1) as f32 / (CROSSFADE_FRAMES + 1) as f32;
+                let tail = (clip * count + span + k) as f32;
+                let head = (((clip + 1) % 3) * count + k) as f32;
+                let value = ((1.0 - alpha) * tail + alpha * head).round() as u8;
+                assert!(rgb.iter().all(|&v| v == value));
+                assert!(sound.iter().all(|&v| v == 0));
+            }
+        }
+        eprintln!("idle {width}x{height} merge={elapsed:?} reused={moved}/{body} saved={}B hash={:x}",
+            moved * (bytes + 8000), hash.finalize());
+        assert_eq!(moved, body, "unmodified frame data must be moved, not copied");
     }
 }
