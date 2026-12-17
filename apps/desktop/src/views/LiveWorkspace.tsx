@@ -365,7 +365,8 @@ export function LiveWorkspace({
     if (playout.speaking) {
       const { at, end } = scheduleNativeAudio(ctx, frame.pcm, nextAudioTimeRef.current);
       nextAudioTimeRef.current = end;
-      playout.pushSpeech(frame, buf.byteLength, at, end);
+      playout.pushSpeech(frame, buf.byteLength, at, end,
+        ctx.state === "running" ? ctx.currentTime : undefined);
     } else {
       // All idle packets carry zero audio; retain only the freshest picture.
       playout.pushIdle(frame);

@@ -81,13 +81,26 @@ export class NativeVideoPlayout<T> {
 
   pushIdle(frame: T) { this.idle = frame; }
 
-  pushSpeech(frame: T, bytes: number, at: number, end: number): boolean {
+  pushSpeech(frame: T, bytes: number, at: number, end: number, audioNow?: number): boolean {
     // Keep the audio tail even if video exceeds its buffer budget.
     this.audioEnd = end;
-    if (this.queue.length >= this.maxFrames || this.bytes + bytes > this.maxBytes) return false;
+    if (bytes > this.maxBytes) return false;
+    // On a delayed paint, the next refresh could only present the latest due
+    // frame anyway. Reclaim its superseded predecessors before rejecting new
+    // video. Never discard that latest frame or any future frame here.
+    if (audioNow !== undefined) {
+      while (this.lacksCapacity(bytes) && this.queue.length > 1 && this.queue[1].at <= audioNow) {
+        this.bytes -= this.queue.shift()!.bytes;
+      }
+    }
+    if (this.lacksCapacity(bytes)) return false;
     this.queue.push({ frame, bytes, at });
     this.bytes += bytes;
     return true;
+  }
+
+  private lacksCapacity(bytes: number): boolean {
+    return this.queue.length >= this.maxFrames || this.bytes + bytes > this.maxBytes;
   }
 
   takeFrame(now: number): T | undefined {
