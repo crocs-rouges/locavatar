@@ -11,7 +11,12 @@ for ($folder = Get-Item -LiteralPath $dir; $folder; $folder = $folder.Parent) {
     if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to update a redirected install directory.' }
 }
 $left=0
-foreach ($f in @(Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json)) {
+$record = ConvertFrom-Json -InputObject (Get-Content -LiteralPath $manifest -Raw)
+# Windows PowerShell 5.1 sometimes serialized the initial test receipt as {value,Count}.
+if ($record -isnot [array] -and $record.PSObject.Properties['value'] -and $record.value -is [array]) {
+    $record = $record.value
+}
+foreach ($f in $record) {
     if (($f.name -notmatch '^[a-zA-Z0-9_.-]+\.dll$' -and $f.name -notin @('ffmpeg.exe','ffprobe.exe','ffmpeg-GPL.txt','ffmpeg-build.txt','runtime-provenance.txt')) -or
        $f.name -ieq 'vidu_worker.dll') { throw 'Unrecognized runtime receipt.' }
     $p=Join-Path $dir $f.name

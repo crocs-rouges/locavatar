@@ -27,9 +27,9 @@ try {
     $manifest = $zip.GetEntry('runtime-files.json')
     if (!$manifest -or $manifest.Length -gt 32768) { throw 'Invalid runtime archive manifest.' }
     $r = [IO.StreamReader]::new($manifest.Open())
-    try { $files = @($r.ReadToEnd() | ConvertFrom-Json) } finally { $r.Dispose() }
+    try { $files = ConvertFrom-Json -InputObject $r.ReadToEnd() } finally { $r.Dispose() }
     $allowText = @('ffmpeg-GPL.txt','ffmpeg-build.txt','runtime-provenance.txt')
-    $names = @($files | ForEach-Object name)
+    $names = @($files | ForEach-Object { $_.name })
     if (@($names | Sort-Object -Unique).Count -ne $names.Count) { throw 'Duplicate runtime filenames.' }
     foreach ($required in @('torch_cpu.dll','torch_cuda.dll','cudart64_12.dll','cudnn64_9.dll','ffmpeg.exe','ffprobe.exe')) {
         if ($names -notcontains $required) { throw "Runtime archive is missing $required." }
@@ -48,7 +48,10 @@ try {
         if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ne $f.sha256) { throw "Runtime file hash mismatch: $($f.name)" }
     }
     foreach ($f in $files) { Move-Item -LiteralPath (Join-Path $tmp $f.name) -Destination (Join-Path $dir $f.name) -Force }
-    [IO.File]::WriteAllText((Join-Path $dir ".locavatar-runtime-files.json"),(ConvertTo-Json -InputObject $files),[Text.UTF8Encoding]::new($false))
+    $receipt = @(foreach ($f in $files) {
+        [pscustomobject]@{name=$f.name; bytes=[long]$f.bytes; sha256=$f.sha256}
+    })
+    [IO.File]::WriteAllText((Join-Path $dir ".locavatar-runtime-files.json"),(ConvertTo-Json -InputObject $receipt),[Text.UTF8Encoding]::new($false))
     Write-Output "Verified and installed $($files.Count) app-local runtime files under $dir"
 } finally {
     $zip.Dispose()
