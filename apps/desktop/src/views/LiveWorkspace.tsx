@@ -24,6 +24,7 @@ import {
 import { formatVoiceDisplayName, inferLanguageFromVoice } from "../lib/audio";
 import { DialogueInput, type DialogueMode, type MicIssue } from "../lib/dialogueInput";
 import { Locale, t } from "../lib/i18n";
+import { decodeNativeFrame, NativeVideoPlayout, scheduleNativeAudio, type NativeVideoFrame } from "../lib/nativeVideoPlayout";
 import { getDefaultPosterBlob, isTauriEnv, mossPreviewVoice } from "../lib/platform";
 
 interface LiveWorkspaceProps {
@@ -122,6 +123,9 @@ export function LiveWorkspace({
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micProcRef = useRef<ScriptProcessorNode | null>(null);
   const nextAudioTimeRef = useRef<number>(0);
+  const playout = useRef(new NativeVideoPlayout<NativeVideoFrame>()).current;
+  const refreshRef = useRef<number | null>(null);
+  const imageDataRef = useRef<ImageData | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const endpointAtRef = useRef<number>(0);
   const [nativeStreamActive, setNativeStreamActive] = useState(false);
@@ -233,6 +237,11 @@ export function LiveWorkspace({
         turn_error: "error",
       };
       if (type) setLivePhase(phaseAlias[type] ?? type);
+      if (type === "speaking") playout.beginSpeech();
+      if (type === "rendered" || type === "idle" || type === "turn_error" || type === "error") {
+        playout.endSpeech();
+        requestNativeRefresh();
+      }
 
       if (type === "ready" && ev.mode === "text" && ev.voice_unavailable && input.stream) {
         switchToText("recognizer", false);
@@ -289,54 +298,55 @@ export function LiveWorkspace({
     }
   }
 
-  function renderNativeAvPacket(buf: ArrayBuffer) {
-    const view = new DataView(buf);
-    if (view.byteLength < 17 || view.getUint8(0) !== 0x01) return;
-    const width = view.getUint32(1, true);
-    const height = view.getUint32(5, true);
-    const rgbLen = view.getUint32(9, true);
-    const pcmLen = view.getUint32(13, true);
-
+  function drawNativeFrame({ width, height, rgb }: NativeVideoFrame) {
     const canvas = canvasRef.current;
-    if (canvas && rgbLen === width * height * 3) {
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width;
-        canvas.height = height;
-      }
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        const imgData = ctx.createImageData(width, height);
-        const rgb = new Uint8Array(buf, 17, rgbLen);
-        const dst = imgData.data;
-        for (let i = 0, j = 0; i < rgbLen; i += 3, j += 4) {
-          dst[j] = rgb[i];
-          dst[j + 1] = rgb[i + 1];
-          dst[j + 2] = rgb[i + 2];
-          dst[j + 3] = 255;
-        }
-        ctx.putImageData(imgData, 0, 0);
-      }
+    if (!canvas) return;
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
     }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    let image = imageDataRef.current;
+    if (!image || image.width !== width || image.height !== height) {
+      image = ctx.createImageData(width, height);
+      imageDataRef.current = image;
+    }
+    const dst = image.data;
+    for (let i = 0, j = 0; i < rgb.length; i += 3, j += 4) {
+      dst[j] = rgb[i];
+      dst[j + 1] = rgb[i + 1];
+      dst[j + 2] = rgb[i + 2];
+      dst[j + 3] = 255;
+    }
+    ctx.putImageData(image, 0, 0);
+  }
 
-    const actx = audioCtxRef.current;
-    if (actx && pcmLen >= 4) {
-      const pcmOffset = 17 + rgbLen;
-      const samples = pcmLen / 4;
-      const audioBuf = actx.createBuffer(2, samples, 48000);
-      const ch0 = audioBuf.getChannelData(0);
-      const ch1 = audioBuf.getChannelData(1);
-      for (let i = 0; i < samples; i++) {
-        ch0[i] = view.getInt16(pcmOffset + i * 4, true) / 32768.0;
-        ch1[i] = view.getInt16(pcmOffset + i * 4 + 2, true) / 32768.0;
-      }
-      const src = actx.createBufferSource();
-      src.buffer = audioBuf;
-      src.connect(actx.destination);
-      const now = actx.currentTime;
-      const startAt = Math.max(now + 0.02, nextAudioTimeRef.current);
-      src.start(startAt);
-      nextAudioTimeRef.current = startAt + audioBuf.duration;
+  function requestNativeRefresh() {
+    if (refreshRef.current !== null || !playout.needsRefresh) return;
+    refreshRef.current = requestAnimationFrame(() => {
+      refreshRef.current = null;
+      const ctx = audioCtxRef.current;
+      if (!ctx) return;
+      const frame = playout.takeFrame(ctx.currentTime);
+      if (frame) drawNativeFrame(frame);
+      requestNativeRefresh();
+    });
+  }
+
+  function renderNativeAvPacket(buf: ArrayBuffer) {
+    const frame = decodeNativeFrame(buf);
+    const ctx = audioCtxRef.current;
+    if (!frame || !ctx) return;
+    if (playout.speaking) {
+      const { at, end } = scheduleNativeAudio(ctx, frame.pcm, nextAudioTimeRef.current);
+      nextAudioTimeRef.current = end;
+      playout.pushSpeech(frame, buf.byteLength, at, end);
+    } else {
+      // All idle packets carry zero audio; retain only the freshest picture.
+      playout.pushIdle(frame);
     }
+    requestNativeRefresh();
   }
 
   // Unlock playback from the user's click/Enter, even when no recording is requested.
@@ -599,6 +609,12 @@ export function LiveWorkspace({
     ws?.close();
     disconnectCapture();
     input.reset();
+    if (refreshRef.current !== null) {
+      cancelAnimationFrame(refreshRef.current);
+      refreshRef.current = null;
+    }
+    playout.reset();
+    imageDataRef.current = null;
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => {});
       audioCtxRef.current = null;
@@ -1110,7 +1126,7 @@ export function LiveWorkspace({
 
             <div className="demo-badge bottom">
               <span>{outputText}</span>
-              <em>24 fps</em>
+              <em title={zh ? "视频素材时间基准，非实测帧率" : "Media timebase, not measured playback"}>{zh ? "源 24 fps" : "24 fps source"}</em>
             </div>
           </section>
         </div>
