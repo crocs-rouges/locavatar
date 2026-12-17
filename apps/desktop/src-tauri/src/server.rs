@@ -1,7 +1,7 @@
 use crate::asr::SenseVoiceAsr;
 use crate::llm::{compose_reply, test_llm_connection, DialogueConfig};
 use crate::local_dialogue;
-use crate::portrait::{available_sizes, fit_portrait, parse_size_preset};
+use crate::portrait::{available_sizes, fit_portrait, local_upscaler, parse_size_preset, DEFAULT_SIZE};
 use crate::tts::{encode_wav_stereo_48k, MossTts, VoiceInfo, TTS_SAMPLE_RATE};
 use crate::vad::{SileroVad, VAD_CHUNK};
 use crate::worker::NativeWorker;
@@ -83,20 +83,22 @@ pub struct NativeEngineState {
     pub active_session: AtomicBool,
     pub next_req_id: AtomicU64,
     pub logs: Mutex<Vec<String>>,
+    portrait_update: Mutex<()>,
 }
 
 impl NativeEngineState {
     pub fn new(paths: EnginePaths) -> Arc<Self> {
         let vad_path = paths.model_root.join("vad").join("silero_vad.onnx");
         let portrait_png = paths.work_dir.join("portrait_fitted.png");
+        let upscale = local_upscaler(&paths.model_root);
         Arc::new(Self {
             paths,
             phase: RwLock::new("loading".to_string()),
             error: RwLock::new(None),
-            size: RwLock::new("288x2".to_string()),
+            size: RwLock::new(if upscale { "288x2" } else { DEFAULT_SIZE }.to_string()),
             fit: RwLock::new("pad".to_string()),
             avatar_dims: RwLock::new((288, 512)),
-            output_dims: RwLock::new((576, 1024)),
+            output_dims: RwLock::new(if upscale { (576, 1024) } else { (288, 512) }),
             portrait_png: RwLock::new(portrait_png),
             current_voice: RwLock::new(String::new()),
             worker: Mutex::new(None),
@@ -108,6 +110,7 @@ impl NativeEngineState {
             active_session: AtomicBool::new(false),
             next_req_id: AtomicU64::new(1),
             logs: Mutex::new(Vec::new()),
+            portrait_update: Mutex::new(()),
         })
     }
 
@@ -125,13 +128,21 @@ impl NativeEngineState {
         *self.error.write().await = None;
 
         std::fs::create_dir_all(&self.paths.work_dir).map_err(|e| e.to_string())?;
-        let src_bytes = std::fs::read(&self.paths.image_path)
-            .map_err(|e| format!("Read default portrait failed: {}", e))?;
         let size = self.size.read().await.clone();
         let fit = self.fit.read().await.clone();
         let out_png = self.paths.work_dir.join("portrait_fitted.png");
-
-        let (aw, ah, ow, oh) = fit_portrait(&src_bytes, &out_png, &size, &fit)?;
+        let saved = self.paths.work_dir.join("applied_portrait.bin");
+        let fitted = std::fs::read(&saved)
+            .ok()
+            .and_then(|p| fit_portrait(&p, &out_png, &size, &fit).ok());
+        let (aw, ah, ow, oh) = match fitted {
+            Some(dims) => dims,
+            None => {
+                let src = std::fs::read(&self.paths.image_path)
+                    .map_err(|e| format!("Read default portrait failed: {}", e))?;
+                fit_portrait(&src, &out_png, &size, &fit)?
+            }
+        };
         *self.avatar_dims.write().await = (aw, ah);
         *self.output_dims.write().await = (ow, oh);
         *self.portrait_png.write().await = out_png.clone();
@@ -282,7 +293,8 @@ impl NativeEngineState {
             languages: vec!["zh".to_string(), "en".to_string()],
             busy: self.active_session.load(Ordering::Relaxed),
             configured_dialogue: false,
-            sizes: available_sizes().into_iter().map(String::from).collect(),
+            sizes: available_sizes(local_upscaler(&self.paths.model_root))
+                .into_iter().map(String::from).collect(),
             size,
             fit,
             avatar_width: aw,
@@ -326,8 +338,15 @@ async fn handle_status(State(st): State<Arc<NativeEngineState>>) -> Json<StatusS
 async fn handle_poster(State(st): State<Arc<NativeEngineState>>) -> Response {
     let p = st.portrait_png.read().await.clone();
     match tokio::fs::read(&p).await {
-        Ok(bytes) => ([(header::CONTENT_TYPE, "image/png")], bytes).into_response(),
-        Err(_) => (StatusCode::NOT_FOUND, "Poster not found").into_response(),
+        Ok(bytes) => (
+            [(header::CONTENT_TYPE, "image/png"), (header::CACHE_CONTROL, "no-store")],
+            bytes,
+        ).into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            [(header::CACHE_CONTROL, "no-store")],
+            "Poster not found",
+        ).into_response(),
     }
 }
 
@@ -335,83 +354,125 @@ async fn handle_portrait(
     State(st): State<Arc<NativeEngineState>>,
     mut mp: Multipart,
 ) -> Response {
+    let Ok(_update) = st.portrait_update.try_lock() else {
+        return (StatusCode::CONFLICT, "A portrait is already being applied").into_response();
+    };
+    if st.active_session.load(Ordering::Acquire)
+        || !matches!(st.phase.read().await.as_str(), "ready" | "error")
+    {
+        return (StatusCode::CONFLICT, "Wait for the desktop to be ready and stop any active call").into_response();
+    }
     let mut size = st.size.read().await.clone();
     let mut fit = st.fit.read().await.clone();
-    let mut file_bytes: Option<Vec<u8>> = None;
-
-    while let Ok(Some(field)) = mp.next_field().await {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "size" {
-            if let Ok(v) = field.text().await {
-                size = v;
-            }
-        } else if name == "fit" {
-            if let Ok(v) = field.text().await {
-                fit = v;
-            }
-        } else if name == "portrait" {
-            if let Ok(b) = field.bytes().await {
-                file_bytes = Some(b.to_vec());
-            }
+    let mut upload: Option<Vec<u8>> = None;
+    loop {
+        let field = match mp.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        };
+        match field.name().unwrap_or_default() {
+            "size" => match field.text().await {
+                Ok(v) => size = v,
+                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            },
+            "fit" => match field.text().await {
+                Ok(v) => fit = v,
+                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            },
+            "portrait" => match field.bytes().await {
+                Ok(v) if !v.is_empty() => upload = Some(v.to_vec()),
+                Ok(_) => return (StatusCode::BAD_REQUEST, "Portrait file is empty").into_response(),
+                Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+            },
+            _ => {}
         }
     }
 
-    let src = match file_bytes {
-        Some(b) if !b.is_empty() => b,
-        _ => match std::fs::read(&st.paths.image_path) {
-            Ok(b) => b,
+    if !matches!(fit.as_str(), "pad" | "crop") {
+        return (StatusCode::BAD_REQUEST, "Unknown portrait fit").into_response();
+    }
+    if !available_sizes(local_upscaler(&st.paths.model_root)).contains(&size.as_str()) {
+        return (StatusCode::BAD_REQUEST, "This size needs a supported local preset and installed upscaler").into_response();
+    }
+    let (_, scale) = parse_size_preset(&size).expect("configured portrait size");
+    let saved = st.paths.work_dir.join("applied_portrait.bin");
+    let is_upload = upload.is_some();
+    let src = match upload {
+        Some(bytes) => bytes,
+        None => match std::fs::read(&saved).or_else(|_| std::fs::read(&st.paths.image_path)) {
+            Ok(bytes) => bytes,
             Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
         },
     };
 
-    if let Err(e) = std::fs::write(st.paths.work_dir.join("uploaded_source.bin"), &src) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-    }
-
-    *st.size.write().await = size.clone();
-    *st.fit.write().await = fit.clone();
-    *st.phase.write().await = "loading".to_string();
-
-    let out_png = st.paths.work_dir.join("portrait_fitted.png");
+    // Stage and validate geometry before changing any live state. A rejected
+    // image must not poison the currently running model or its saved portrait.
+    let revision = st.next_req_id.fetch_add(1, Ordering::Relaxed);
+    let out_png = st.paths.work_dir.join(format!("portrait_fitted-{revision}.png"));
     let (aw, ah, ow, oh) = match fit_portrait(&src, &out_png, &size, &fit) {
         Ok(dims) => dims,
-        Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
-    };
-    *st.avatar_dims.write().await = (aw, ah);
-    *st.output_dims.write().await = (ow, oh);
-    *st.portrait_png.write().await = out_png.clone();
-
-    // Restart worker with new portrait size
-    *st.worker.lock().await = None;
-    let (_, scale) = parse_size_preset(&size).unwrap_or((288, 2));
-    match NativeWorker::spawn(
-        &st.paths.engine_path,
-        &st.paths.model_root,
-        &out_png,
-        &st.paths.work_dir,
-        aw,
-        ah,
-        scale,
-        &[],
-    ) {
-        Ok(w) => {
-            let ww = w.width;
-            let wh = w.height;
-            *st.output_dims.write().await = (ww, wh);
-            *st.worker.lock().await = Some(w);
-            *st.phase.write().await = "generating_idle".to_string();
-            if let Ok(idle) = st.generate_idle_loop(ww, wh).await {
-                *st.idle_loop.write().await = Some(idle);
-            }
-            *st.phase.write().await = "ready".to_string();
-            Json(serde_json::json!({ "size": size, "fit": fit, "phase": "ready" })).into_response()
-        }
         Err(e) => {
+            let _ = std::fs::remove_file(&out_png);
+            return (StatusCode::BAD_REQUEST, e).into_response();
+        }
+    };
+
+    *st.phase.write().await = "loading".to_string();
+    *st.error.write().await = None;
+    *st.idle_loop.write().await = None;
+    *st.worker.lock().await = None;
+    let worker = if st.paths.engine_path.is_file() {
+        let path = st.paths.engine_path.clone();
+        let models = st.paths.model_root.clone();
+        let work = st.paths.work_dir.clone();
+        let image = out_png.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            NativeWorker::spawn(&path, &models, &image, &work, aw, ah, scale, &[])
+        }).await.map_err(|e| e.to_string()).and_then(|r| r);
+        match result {
+            Ok(worker) => Some(worker),
+            Err(e) => {
+                let _ = std::fs::remove_file(&out_png);
+                *st.phase.write().await = "error".to_string();
+                *st.error.write().await = Some(e.clone());
+                return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+            }
+        }
+    } else { None };
+
+    if is_upload {
+        let scratch = st.paths.work_dir.join(format!("applied_portrait-{revision}.tmp"));
+        if let Err(e) = std::fs::write(&scratch, &src).and_then(|_| std::fs::rename(&scratch, &saved)) {
+            let _ = std::fs::remove_file(&scratch);
+            let _ = std::fs::remove_file(&out_png);
+            let error = format!("Could not save portrait: {e}");
             *st.phase.write().await = "error".to_string();
-            *st.error.write().await = Some(e.clone());
-            (StatusCode::INTERNAL_SERVER_ERROR, e).into_response()
+            *st.error.write().await = Some(error.clone());
+            return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
         }
     }
+    let (width, height) = worker.as_ref().map(|w| (w.width, w.height)).unwrap_or((ow, oh));
+    let native = worker.is_some();
+    *st.worker.lock().await = worker;
+    *st.size.write().await = size.clone();
+    *st.fit.write().await = fit.clone();
+    *st.avatar_dims.write().await = (aw, ah);
+    *st.output_dims.write().await = (width, height);
+    let previous = std::mem::replace(&mut *st.portrait_png.write().await, out_png.clone());
+    if previous != out_png && previous.parent() == Some(st.paths.work_dir.as_path()) {
+        let _ = std::fs::remove_file(previous);
+    }
+
+    if native {
+        *st.phase.write().await = "generating_idle".to_string();
+        match st.generate_idle_loop(width, height).await {
+            Ok(idle) => *st.idle_loop.write().await = Some(idle),
+            Err(e) => st.log(format!("Idle animation unavailable; using the applied portrait: {e}")).await,
+        }
+    }
+    *st.phase.write().await = "ready".to_string();
+    Json(serde_json::json!({ "size": size, "fit": fit, "phase": "ready" })).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1106,4 +1167,113 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
     idle_task.abort();
     send_task.abort();
     st.active_session.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod portrait_regressions {
+    use super::*;
+
+    fn paths(label: &str) -> EnginePaths {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("locavatar-{label}-{nonce}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("input.png");
+        std::fs::write(&image, include_bytes!("../resources/portrait.png")).unwrap();
+        EnginePaths {
+            engine_path: dir.join("not-present"),
+            model_root: dir.join("models"),
+            image_path: image,
+            work_dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_without_upscale_reports_native_size() {
+        let paths = paths("no-upscale");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        let status = st.status_snapshot().await;
+        let result = (status.size, status.output_width, status.output_height, status.sizes);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((&*result.0, result.1, result.2), ("288", 288, 512));
+        assert!(result.3.iter().all(|x| !x.ends_with("x2")));
+    }
+
+    #[tokio::test]
+    async fn invalid_portrait_keeps_last_good_state_and_poster() {
+        let paths = paths("invalid-portrait");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        *st.phase.write().await = "ready".to_string();
+        let existing = dir.join("portrait_fitted.png");
+        let existing_bytes = include_bytes!("../resources/portrait.png");
+        std::fs::write(&existing, existing_bytes).unwrap();
+        let old = st.status_snapshot().await;
+        let app = Router::new().route("/portrait", post(handle_portrait)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener_task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let body = "--portrait-test\r\nContent-Disposition: form-data; name=\"fit\"\r\n\r\ncrop\r\n--portrait-test\r\nContent-Disposition: form-data; name=\"portrait\"; filename=\"bad.png\"\r\nContent-Type: image/png\r\n\r\ninvalid image\r\n--portrait-test--\r\n";
+        let res = reqwest::Client::new()
+            .post(format!("http://{addr}/portrait"))
+            .header("content-type", "multipart/form-data; boundary=portrait-test")
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        let now = st.status_snapshot().await;
+        let unchanged = std::fs::read(&existing).unwrap() == existing_bytes;
+        let saved_upload = dir.join("uploaded_source.bin").exists();
+        listener_task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(now.phase, "ready", "invalid image must leave working engine ready");
+        assert_eq!(now.fit, old.fit);
+        assert_eq!(now.size, old.size);
+        assert!(unchanged);
+        assert!(!saved_upload, "never persist rejected bytes");
+    }
+
+    #[tokio::test]
+    async fn same_size_upload_updates_poster_and_later_fit_keeps_that_image() {
+        let paths = paths("apply-portrait");
+        let dir = paths.work_dir.clone();
+        let st = NativeEngineState::new(paths);
+        *st.phase.write().await = "ready".to_string();
+        let app = Router::new()
+            .route("/portrait", post(handle_portrait))
+            .route("/poster", get(handle_poster))
+            .with_state(st);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let mut pixels = Vec::new();
+        let mut portraits = Vec::new();
+        for (upload, fit) in [(Some([220u8, 10, 5]), "pad"), (Some([1, 30, 200]), "pad"), (None, "crop")] {
+            let mut body = format!("--portrait-test\r\nContent-Disposition: form-data; name=\"fit\"\r\n\r\n{fit}\r\n").into_bytes();
+            if let Some(color) = upload {
+                let img = image::RgbImage::from_pixel(64, 96, image::Rgb(color));
+                let mut bytes = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+                body.extend_from_slice(b"--portrait-test\r\nContent-Disposition: form-data; name=\"portrait\"; filename=\"valid.png\"\r\nContent-Type: image/png\r\n\r\n");
+                body.extend_from_slice(&bytes.into_inner());
+                body.extend_from_slice(b"\r\n");
+            }
+            body.extend_from_slice(b"--portrait-test--\r\n");
+            let res = client.post(format!("http://{addr}/portrait"))
+                .header("content-type", "multipart/form-data; boundary=portrait-test")
+                .body(body).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let png = client.get(format!("http://{addr}/poster")).send().await.unwrap();
+            assert_eq!(png.headers()["cache-control"], "no-store");
+            let photo = image::load_from_memory(&png.bytes().await.unwrap()).unwrap().to_rgb8();
+            pixels.push(photo.get_pixel(photo.width() / 2, photo.height() / 2).0);
+            portraits.push(photo.dimensions());
+        }
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(portraits[0], portraits[1], "geometry alone cannot signal a new portrait");
+        assert_eq!(pixels, [[220, 10, 5], [1, 30, 200], [1, 30, 200]]);
+    }
 }

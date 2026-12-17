@@ -4,10 +4,13 @@ use std::path::Path;
 pub const ALIGN: u32 = 32;
 pub const MAX_LATENT_TOKENS: u32 = 4096;
 pub const LATENT_STRIDE: u32 = 16;
-pub const DEFAULT_SIZE: &str = "480x2";
+pub const DEFAULT_SIZE: &str = "288";
 
 pub fn parse_size_preset(size: &str) -> Result<(u32, u32), String> {
     match size {
+        "288" => Ok((288, 1)),
+        "384" => Ok((384, 1)),
+        "480" => Ok((480, 1)),
         "288x2" => Ok((288, 2)),
         "384x2" => Ok((384, 2)),
         "480x2" => Ok((480, 2)),
@@ -18,8 +21,16 @@ pub fn parse_size_preset(size: &str) -> Result<(u32, u32), String> {
     }
 }
 
-pub fn available_sizes() -> Vec<&'static str> {
-    vec!["288x2", "384x2", "480x2", "512", "640", "768"]
+pub fn available_sizes(upscale: bool) -> Vec<&'static str> {
+    let mut sizes = vec!["288", "384", "480", "512", "640", "768"];
+    if upscale {
+        sizes.extend(["288x2", "384x2", "480x2"]);
+    }
+    sizes
+}
+
+pub fn local_upscaler(root: &Path) -> bool {
+    root.join("upscale_models").join("nanovsr_644k_x4.safetensors").is_file()
 }
 
 fn align_down(v: f64) -> u32 {

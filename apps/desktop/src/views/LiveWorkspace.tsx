@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import bundledPortrait from "../../src-tauri/resources/portrait.png";
 import {
   ChevronRight,
   Gauge,
@@ -54,19 +55,6 @@ function formatSizePresetLabel(preset: string, locale: Locale): string {
   return locale === "zh" ? `短边 ${preset} 原生` : `Short ${preset} native`;
 }
 
-function estimateOutputDims(preset: string, status: ServerStatus | null): string {
-  if (status?.output_width && status?.output_height) {
-    return `${status.output_width} × ${status.output_height}`;
-  }
-  const m = preset.match(/^(\d+)(?:x(\d+))?$/i);
-  if (!m) return "—";
-  const short = Number(m[1]);
-  const scale = m[2] ? Number(m[2]) : 1;
-  const outW = short * scale;
-  const outH = Math.round((short * 16) / 9 / 32) * 32 * scale;
-  return `${outW} × ${outH}`;
-}
-
 export function LiveWorkspace({
   endpoint,
   modelRoot,
@@ -85,12 +73,15 @@ export function LiveWorkspace({
   onRefreshVoices,
   onRefreshStatus,
 }: LiveWorkspaceProps) {
-  const [size, setSize] = useState("480x2");
+  const [size, setSize] = useState("288");
   const [fit, setFit] = useState<"pad" | "crop">("pad");
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [previewThumb, setPreviewThumb] = useState<string | null>(null);
   const [defaultPosterUrl, setDefaultPosterUrl] = useState<string | null>(null);
   const [applyingPortrait, setApplyingPortrait] = useState(false);
+  const [posterRevision, setPosterRevision] = useState(0);
+  const [failedServerPoster, setFailedServerPoster] = useState<string | null>(null);
+  const [failedPreview, setFailedPreview] = useState<string | null>(null);
 
   const [callState, setCallState] = useState<"idle" | "connecting" | "connected">("idle");
   const [draft, setDraft] = useState("");
@@ -133,10 +124,12 @@ export function LiveWorkspace({
   const activeVoiceObj = voices.find((v) => v.id === activeVoice) ?? null;
   const inferredLanguage = inferLanguageFromVoice(activeVoiceObj);
 
-  // Load default demo portrait from local repo assets so the stage looks alive even before connecting
+  // A bundled portrait is always available; optionally load a configured portrait.
   useEffect(() => {
     let active = true;
     let objUrl: string | null = null;
+    setDefaultPosterUrl(null);
+    if (!defaultImagePath) return;
     void getDefaultPosterBlob(defaultImagePath).then((blob) => {
       if (!active || !blob) return;
       objUrl = URL.createObjectURL(blob);
@@ -161,11 +154,19 @@ export function LiveWorkspace({
     };
   }, [endpoint]);
 
-  const posterUrl = previewThumb
-    ? previewThumb
-    : online
-      ? `${buildApiUrl(endpoint, "/api/avatar-live/poster")}?v=${status?.avatar_width ?? 0}x${status?.avatar_height ?? 0}`
-      : defaultPosterUrl ?? undefined;
+  const ready = online && status?.phase === "ready";
+  const canApply = online && (ready || status?.phase === "error");
+  const localPoster = defaultPosterUrl ?? bundledPortrait;
+  const serverPoster = (ready || (online && applyingPortrait))
+    ? buildApiUrl(endpoint, "/api/avatar-live/poster" + "?revision=" + posterRevision)
+    : null;
+  const posterUrl = serverPoster && serverPoster !== failedServerPoster ? serverPoster : localPoster;
+  const thumbnailUrl = previewThumb && previewThumb !== failedPreview ? previewThumb : posterUrl;
+  const markBrokenPoster = (src: string) => {
+    if (src === defaultPosterUrl) setDefaultPosterUrl(null);
+    else if (src === previewThumb) setFailedPreview(src);
+    else if (src === serverPoster) setFailedServerPoster(src);
+  };
 
   const hasPendingPortrait =
     Boolean(pendingFile) ||
@@ -182,6 +183,7 @@ export function LiveWorkspace({
         URL.revokeObjectURL(previewThumb);
         setPreviewThumb(null);
       }
+      setPosterRevision((n) => n + 1);
       onRefreshStatus();
     } catch (e) {
       setErrorMsg(e instanceof Error ? e.message : String(e));
@@ -635,7 +637,6 @@ export function LiveWorkspace({
   }
 
   const zh = locale === "zh";
-  const ready = online && status?.phase === "ready";
   const issues: Record<MicIssue, string> = zh
     ? {
         denied: "未获麦克风权限，已切换为文字。授权后可再试语音。",
@@ -690,7 +691,9 @@ export function LiveWorkspace({
     return (locale === "zh" ? zhMap[key] : enMap[key]) || key;
   })();
 
-  const outputText = estimateOutputDims(size, status);
+  const outputText = ready && status?.output_width && status?.output_height
+    ? String(status.output_width) + " × " + String(status.output_height)
+    : "—";
   const avatarDimsHint =
     status?.avatar_width && status?.avatar_height
       ? `${status.avatar_width} × ${status.avatar_height}`
@@ -738,7 +741,7 @@ export function LiveWorkspace({
                     onClick={() => fileInputRef.current?.click()}
                     title={t(locale, "changePortrait")}
                   >
-                    {posterUrl ? <img src={posterUrl} alt="Portrait" /> : <UserRound size={20} />}
+                    <img src={thumbnailUrl} alt="Portrait" onError={() => markBrokenPoster(thumbnailUrl)} />
                   </div>
 
                   <div className="demo-portrait-actions">
@@ -778,7 +781,7 @@ export function LiveWorkspace({
                       <button
                         type="button"
                         className="demo-btn demo-btn-primary"
-                        disabled={!online || !hasPendingPortrait || applyingPortrait || callState !== "idle"}
+                        disabled={!canApply || !hasPendingPortrait || applyingPortrait || callState !== "idle" || Boolean(previewThumb && previewThumb === failedPreview)}
                         onClick={() => void handleApplyPortrait()}
                       >
                         <span>
@@ -810,7 +813,7 @@ export function LiveWorkspace({
                       disabled={applyingPortrait}
                       onChange={(e) => setSize(e.target.value)}
                     >
-                      {(status?.sizes ?? ["288x2", "384x2", "480x2", "512", "640", "768"]).map((s) => (
+                      {(status?.sizes ?? ["288"]).map((s) => (
                         <option key={s} value={s}>
                           {formatSizePresetLabel(s, locale)}
                         </option>
@@ -1112,7 +1115,7 @@ export function LiveWorkspace({
                 />
               </>
             ) : posterUrl ? (
-              <img className="demo-stage-poster" src={posterUrl} alt="Avatar" />
+              <img className="demo-stage-poster" src={posterUrl} alt="Avatar" onError={() => markBrokenPoster(posterUrl)} />
             ) : (
               <div className="demo-stage-empty">
                 <UserRound size={36} />
