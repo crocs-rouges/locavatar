@@ -108,6 +108,18 @@ std::shared_ptr<const void> map_file(const std::string& path, size_t expected_si
     });
 }
 
+std::filesystem::path watermark_font() {
+    wchar_t root[MAX_PATH + 1]{};
+    const UINT length = GetWindowsDirectoryW(root, MAX_PATH + 1);
+    if (!length || length > MAX_PATH) throw std::runtime_error("Cannot locate Windows fonts");
+    const auto fonts = std::filesystem::path(root) / L"Fonts";
+    for (const auto name : {L"arial.ttf", L"segoeui.ttf"}) {
+        const auto path = fonts / name;
+        if (std::filesystem::is_regular_file(path)) return path;
+    }
+    throw std::runtime_error("Arial or Segoe UI required for the AI-generated video watermark");
+}
+
 size_t page_size() {
     SYSTEM_INFO info {};
     GetSystemInfo(&info);

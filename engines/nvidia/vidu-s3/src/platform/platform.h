@@ -26,6 +26,9 @@ size_t page_size();
 #ifdef _WIN32
 /// Directory of the current executable (not the working directory).
 std::filesystem::path executable_dir();
+
+/// A system font for the AI watermark when FFmpeg has no fontconfig setup.
+std::filesystem::path watermark_font();
 #endif
 
 /// Sets an environment variable for this process (POSIX setenv vs _putenv_s).
