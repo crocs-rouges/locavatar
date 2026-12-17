@@ -85,7 +85,7 @@ ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames,r_frame_
 
 ## 6. 桌面文字 / 语音验收（不需要 LLM）
 
-默认可选「文字」，启动该模式不会请求麦克风。选择「语音」才请求麦克风；未授权、没有设备或采集断开，可以回文字。两类输入经同一条回复、MOSS TTS 和原生视频链路。没有 LLM 配置时，使用本地固定回复逻辑；可以直接输入「你好」验证。本地文字不需要安装 SenseVoice 或 Silero，语音识别才需要它们；**语音输出仍需 MOSS TTS**。每次视频回复当前最长 12 秒。
+默认可选「文字」，启动该模式不会请求麦克风。选择「语音」才请求麦克风；未授权、没有设备或采集断开，可以回文字。两类输入经同一条回复、MOSS TTS 和原生视频链路。不配置 LLM 时，桌面端沿用 Web 的本地模板，例如「你好」→「你好，很高兴见到你。」，「谢谢」→「不客气。」。已适配问候、感谢、身份、能力和本机时间，不命中时会回复「你能多说一点吗？」，不会回显输入。本地文字不需要安装 SenseVoice 或 Silero，语音识别才需要它们；**语音输出仍需 MOSS TTS**。每次视频回复当前最长 12 秒。
 
 Windows 开发树会优先查找 `build-win\bin` 的三件引擎产物。桌面使用的模型根路径可由当前启动进程的 `LOCAVATAR_MODEL_ROOT` 指定（默认 `%APPDATA%\LocAvatar\models`）；不复制、不覆盖现有模型。模型清单将 TTS 必需文件和 ASR/VAD 可选文件分开，因此缺少语音输入资产不会卡在首启下载。台词同时从 WebSocket 发 `reply_text`，引擎错误单独由 `turn_error` 报告；只有实际原生帧完成才会报告 `rendered.source=native`。没有视频引擎时可以发 `poster`，不算 CUDA 验收通过。
 

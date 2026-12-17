@@ -1,5 +1,6 @@
 use crate::asr::SenseVoiceAsr;
 use crate::llm::{compose_reply, test_llm_connection, DialogueConfig};
+use crate::local_dialogue;
 use crate::portrait::{available_sizes, fit_portrait, parse_size_preset};
 use crate::tts::{encode_wav_stereo_48k, MossTts, VoiceInfo, TTS_SAMPLE_RATE};
 use crate::vad::{SileroVad, VAD_CHUNK};
@@ -734,10 +735,8 @@ async fn reply_turn(
                 if language == "zh" { "抱歉，暂时无法回复。".into() }
                 else { "Sorry, I couldn't reply just now.".into() }
             })
-    } else if language == "zh" {
-        format!("你说的是：{}", input)
     } else {
-        format!("You said: {}", input)
+        local_dialogue::reply(input, language)
     };
     let llm_ms = llm_start.elapsed().as_millis();
     send_event(tx, serde_json::json!({"type": "reply_text", "text": reply})).await;

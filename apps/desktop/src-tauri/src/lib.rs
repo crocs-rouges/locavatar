@@ -1,5 +1,6 @@
 mod asr;
 mod llm;
+mod local_dialogue;
 mod models;
 mod portrait;
 mod sentencepiece;
