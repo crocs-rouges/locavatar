@@ -98,6 +98,8 @@ pub struct StatusReport {
     /// Whether a video engine binary is present. Without it the video weights
     /// are unusable, so the UI must not treat them as a blocking download.
     pub engine_available: bool,
+    /// The desktop host may provision only its managed cache, never a selected custom root.
+    pub can_download: bool,
     pub components: Vec<ComponentStatus>,
 }
 
@@ -145,6 +147,7 @@ pub fn status(manifest: &Manifest, root: &Path) -> StatusReport {
         present_bytes: present_total,
         ready,
         engine_available: false,
+        can_download: false,
         components,
     }
 }

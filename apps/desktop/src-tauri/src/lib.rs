@@ -1,4 +1,5 @@
 mod asr;
+mod desktop_paths;
 mod llm;
 mod local_dialogue;
 mod models;
@@ -351,22 +352,37 @@ fn probe_disk() -> (u64, u64) {
 }
 
 /// Runtime-owned data directory (`%APPDATA%\LocAvatar` on Windows).
+fn isolated_data_root() -> Option<PathBuf> {
+    std::env::var_os("LOCAVATAR_DATA_ROOT").map(PathBuf::from)
+}
+
+/// App-owned storage; a process launcher may select a separate existing data tree.
 fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .data_dir()
-        .map(|d| d.join(if is_nvidia_package(app) { "LocAvatar NVIDIA Beta" } else { "LocAvatar" }))
-        .map_err(|e| e.to_string())
+    let base = app.path().data_dir().map_err(|e| e.to_string())?;
+    let default = base.join(if is_nvidia_package(app) { "LocAvatar NVIDIA Beta" } else { "LocAvatar" });
+    desktop_paths::data_root(default, isolated_data_root().as_deref())
 }
 
 fn is_nvidia_package(app: &tauri::AppHandle) -> bool {
     app.config().identifier == "app.locraft.locavatar.nvidia"
 }
 
-fn models_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    match std::env::var_os("LOCAVATAR_MODEL_ROOT").filter(|path| !path.is_empty()) {
-        Some(path) => Ok(PathBuf::from(path)),
-        None => Ok(app_data_dir(app)?.join("models")),
-    }
+fn selected_model_root(
+    app: &tauri::AppHandle,
+    requested: Option<&str>,
+) -> Result<desktop_paths::ModelRoot, String> {
+    // Validate a supplied data scope even when the launcher sets both variables.
+    let data = app_data_dir(app)?;
+    let managed = match std::env::var_os("LOCAVATAR_MODEL_ROOT").filter(|p| !p.is_empty()) {
+        Some(path) => desktop_paths::data_root(data.join("models"), Some(Path::new(&path)))
+            .map_err(|_| "LOCAVATAR_MODEL_ROOT must be an existing absolute local directory")?,
+        None => data.join("models"),
+    };
+    desktop_paths::model_root(
+        managed,
+        requested.map(str::trim).filter(|p| !p.is_empty()).map(Path::new),
+        isolated_data_root().is_some(),
+    )
 }
 
 fn manifest_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -442,9 +458,14 @@ fn engine_binary_path(app: &tauri::AppHandle, root: &Path) -> PathBuf {
 }
 
 #[tauri::command]
-fn models_status(app: tauri::AppHandle) -> Result<models::StatusReport, String> {
+fn models_status(
+    app: tauri::AppHandle,
+    model_root: Option<String>,
+) -> Result<models::StatusReport, String> {
     let manifest = load_manifest(&app)?;
-    let mut report = models::status(&manifest, &models_root(&app)?);
+    let selection = selected_model_root(&app, model_root.as_deref())?;
+    let mut report = models::status(&manifest, &selection.path);
+    report.can_download = selection.can_download;
     report.engine_available = engine_binary_path(&app, &find_project_root()).is_file();
     Ok(report)
 }
@@ -454,9 +475,14 @@ async fn models_download(
     app: tauri::AppHandle,
     state: State<'_, ModelsState>,
     components: Vec<String>,
+    model_root: Option<String>,
 ) -> Result<(), String> {
+    let selection = selected_model_root(&app, model_root.as_deref())?;
+    if !selection.can_download {
+        return Err("This model directory is read-only in the app. Add the missing files yourself, or switch to the app's default model directory to download.".into());
+    }
+    let root = selection.path;
     let manifest = load_manifest(&app)?;
-    let root = models_root(&app)?;
     let client = models::http_client()?;
     state.cancel.store(false, Ordering::Relaxed);
     let cancel = state.cancel.clone();
@@ -481,10 +507,10 @@ fn models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
+fn get_default_paths(app: tauri::AppHandle) -> Result<DefaultPaths, String> {
     let root = find_project_root();
-    let data_dir = app_data_dir(&app).unwrap_or_else(|_| root.join(".locavatar"));
-    let model_root = models_root(&app).unwrap_or_else(|_| data_dir.join("models"));
+    let data_dir = app_data_dir(&app)?;
+    let model_root = selected_model_root(&app, None)?.path;
     let work_dir = data_dir.join("work");
     let engine_path = engine_binary_path(&app, &root);
     let image_path = {
@@ -510,13 +536,13 @@ fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
             p2
         }
     };
-    DefaultPaths {
+    Ok(DefaultPaths {
         project_root: root.to_string_lossy().to_string(),
         model_root: model_root.to_string_lossy().to_string(),
         work_dir: work_dir.to_string_lossy().to_string(),
         engine_path: engine_path.to_string_lossy().to_string(),
         image_path: image_path.to_string_lossy().to_string(),
-    }
+    })
 }
 
 fn check_components(root: &Path, specs: &[(&str, &str, &str, &str)]) -> Vec<ModelComponentStatus> {
@@ -1007,6 +1033,12 @@ async fn get_backend_logs(state: State<'_, SharedHost>) -> Result<Vec<String>, S
 async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args: StartNativeArgs) -> Result<BackendState, String> {
     let port = args.port.unwrap_or(if is_nvidia_package(&app) { 18894 } else { 8894 });
     let endpoint = format!("http://127.0.0.1:{}", port);
+    let model_root = selected_model_root(&app, Some(&args.model_root))?.path;
+    let work_dir = if isolated_data_root().is_some() {
+        app_data_dir(&app)?.join("work")
+    } else {
+        PathBuf::from(&args.work_dir)
+    };
 
     {
         let mut guard = state.lock().map_err(|e| e.to_string())?;
@@ -1021,9 +1053,9 @@ async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args
 
     let paths = EnginePaths {
         engine_path: PathBuf::from(&args.engine_path),
-        model_root: PathBuf::from(&args.model_root),
+        model_root,
         image_path: PathBuf::from(&args.image_path),
-        work_dir: PathBuf::from(&args.work_dir),
+        work_dir,
     };
 
     let engine_state = NativeEngineState::new(paths);
