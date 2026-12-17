@@ -26,6 +26,8 @@ function installTauriFixture() {
     sizes: q.has('nano') ? ['288','384','512','288x2','384x2'] : ['288','384','512'],
     size: '288', fit: 'pad',
   };
+  if (q.has('customRoot')) localStorage.setItem('locavatar.modelRoot', 'D:/existing-models');
+  else localStorage.removeItem('locavatar.modelRoot');
   if (q.has('customWork')) localStorage.setItem('locavatar.launcher', JSON.stringify({workDir:'D:/isolated-work'}));
   const listeners = new Map(), callbacks = new Map();
   let next = 0;
@@ -42,15 +44,22 @@ function installTauriFixture() {
           return {os:'windows',arch:'x64',gpu_summary:'test',recommended_backend:'Local',disk_free_bytes:100,disk_total_bytes:200};
         case 'models_status':
           x.statusCalls++;
+          x.scanRoot = args?.modelRoot;
+          if (x.delayScan) {
+            x.delayScan = false;
+            await new Promise(r => { x.releaseScan = r; });
+            throw new Error('Stale model error');
+          }
           if (q.has('hold') && !x.released) await new Promise(r => { x.release = () => {x.released = true; r();}; });
           if (q.has('checkFail') && x.statusCalls === 1) throw new Error('Test unavailable manifest');
-          return {root:'fixture-models',total_bytes:10,present_bytes:x.present?(x.engine?10:5):0,
+          return {root: x.scanRoot || 'fixture-models', can_download: !q.has('customRoot'),total_bytes:10,present_bytes:x.present?(x.engine?10:5):0,
             ready:x.present && x.engine,engine_available:x.engine,components:[
               {id:'core_video',label:'Fixture video',required:true,size_bytes:5,present_bytes:x.present&&x.engine?5:0,files_done:x.present&&x.engine?1:0,files_total:1,ready:x.present&&x.engine},
               {id:'audio',label:'Fixture audio',required:true,size_bytes:5,present_bytes:x.present?5:0,files_done:x.present?1:0,files_total:1,ready:x.present},
             ]};
         case 'models_download':
           x.downloaded = args.components;
+          x.downloadRoot = args.modelRoot;
           return;
         case 'models_cancel':
           x.cancelled = true;
@@ -59,9 +68,11 @@ function installTauriFixture() {
         case 'start_backend':
           x.starts++;
           x.workDir = args.args.work_dir;
+          x.engineRoot = args.args.model_root;
           if (x.fail) { x.fail=false; throw new Error('Fixture engine failed to start'); }
           return {running:true,endpoint:location.origin,pid:0};
         case 'get_default_poster': return [];
+        case 'inspect_models_grouped': return [];
         case 'moss_list_voices': return {ready:false,voices:[],default_voice:''};
         case 'get_backend_state': return {running:false,endpoint:location.origin};
         default: return null;
@@ -94,6 +105,10 @@ function installTauriFixture() {
         return Promise.resolve(Response.json({phase:'ready',size:x.size,fit:x.fit}));
       }
       if (url.pathname.endsWith('/status')) {
+        if (x.delayStatus) {
+          x.delayStatus = false;
+          return new Promise(r => { x.releaseStatus = () => r(new Response(null, {status:503})); });
+        }
         const scale = x.size.endsWith('x2') ? 2 : 1;
         return Promise.resolve(Response.json({
           phase:'ready',busy:false,size:x.size,sizes:x.sizes,fit:x.fit,voices:[],voice:'',
@@ -180,12 +195,36 @@ test('desktop provisioning, retry, portrait drafts, explicit SR and text without
     await value('document.querySelector(".startup-actions .lc-btn-primary").click()');
     await until(() => value('fixture.downloaded?.length===1'), 'only missing supported models requested');
     assert.deepEqual(await value('fixture.downloaded'),['audio']);
+    assert.equal(await value('fixture.downloadRoot'), await value('fixture.scanRoot'));
     await value('[...document.querySelectorAll(".startup-actions button")].find(b => b.textContent === "取消").click()');
     await until(() => value('fixture.cancelled && document.body.innerText.includes("cancelled")'), 'cancel returns to setup');
     assert.equal(await value('fixture.starts'),0);
 
+    await cdp('Page.navigate',{url:origin+'/?present=0&customRoot&respond'});
+    await until(() => value('location.search.includes("customRoot") && !!document.querySelector(".startup-actions")'), 'existing selected root');
+    assert.equal(await value('fixture.scanRoot'),'D:/existing-models','scan the model directory actually used at launch');
+    assert.match(await value('document.body.innerText'), /D:\/existing-models/);
+    assert.equal(await value('document.querySelector(".startup-actions .lc-btn-primary:not(:disabled)") === null'),true,'custom model roots are read only');
+    await value('document.querySelector(".startup-actions .lc-btn-secondary").click()');
+    await until(() => value('!!document.querySelector(".deferred-models")'), 'defer and edit model path');
+    await value('fixture.delayScan = true; fixture.complete()');
+    await until(() => value('typeof fixture.releaseScan === "function"'), 'older scan in flight');
+    await value('document.querySelector("[aria-label=设置]").click()');
+    await until(() => value('!!document.querySelector(".settings-sheet .lc-input")'), 'models tab');
+    await value('const pathField = document.querySelector(".settings-sheet .lc-input"); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(pathField,"D:/client-models"); pathField.dispatchEvent(new Event("input",{bubbles:true}))');
+    await until(() => value('localStorage.getItem("locavatar.modelRoot")==="D:/client-models"'), 'new model path');
+    await value('document.querySelector(".modal-backdrop").click()');
+    await value('document.querySelector(".deferred-models button").click()');
+    await until(() => value('fixture.starts===1 && fixture.scanRoot==="D:/client-models"'), 'new root passed');
+    await value('fixture.releaseScan()');
+    await sleep(150);
+    assert.equal(await value('fixture.engineRoot'),'D:/client-models');
+    assert.equal(await value('document.querySelector(".startup-gate") === null'),true,'late scan must not replace selected root');
+    assert.equal(await value('fixture.downloaded === undefined'),true);
+
     await cdp('Page.navigate',{url:origin+'/?present=1&checkFail&respond'});
     await until(() => value('document.querySelector("[data-retry-scan]") !== null'), 'failed scan, no engine');
+    assert.match(await value('document.body.innerText'), /Test unavailable manifest/);
     assert.equal(await value('fixture.starts'),0);
     await value('document.querySelector("[data-retry-scan]").click()');
     await until(() => value('document.querySelector("[data-upscale]")?.disabled && !document.querySelector("form input")?.disabled'), 'ready but no upscaler');
@@ -208,9 +247,14 @@ test('desktop provisioning, retry, portrait drafts, explicit SR and text without
     await until(() => value('!document.querySelector("[data-upscale]").checked && document.querySelector("[data-apply-portrait]").disabled'), 'discard settings without reload');
     await value('document.querySelector("[data-upscale]").click()');
     assert.deepEqual(await value('fixture.applied'),[]);
+    await value('fixture.delayStatus = true');
+    await until(() => value('typeof fixture.releaseStatus === "function"'), 'slow status before apply');
     await value('document.querySelector("[data-apply-portrait]").click()');
     await until(() => value('document.querySelector("[data-current-output]").innerText.includes("576 × 1024")'), 'actual output after apply');
     assert.deepEqual(await value('fixture.applied'),[{size:'288x2',fit:'pad'}]);
+    await value('fixture.releaseStatus()');
+    await sleep(150);
+    assert.equal(await value('document.querySelector("[data-upscale]")?.disabled'),false,'late failure cannot revert successful portrait refresh');
     assert.equal(await value('document.querySelector("[data-apply-portrait]").disabled'),true);
     await value('const select = document.querySelector("[data-native-size]"); select.value="512"; select.dispatchEvent(new Event("change",{bubbles:true}))');
     await until(() => value('document.querySelector("[data-upscale]").disabled && !document.querySelector("[data-upscale]").checked'), 'unsupported native preset forces native only');

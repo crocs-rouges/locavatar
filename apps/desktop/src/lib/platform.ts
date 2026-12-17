@@ -305,6 +305,7 @@ export interface ModelComponentStatus {
 
 export interface ModelStatusReport {
   root: string;
+  can_download?: boolean;
   total_bytes: number;
   present_bytes: number;
   ready: boolean;
@@ -324,18 +325,14 @@ export interface ModelProgress {
   message: string | null;
 }
 
-export async function getModelStatus(): Promise<ModelStatusReport | null> {
+export async function getModelStatus(modelRoot: string): Promise<ModelStatusReport | null> {
   if (!isTauriEnv()) return null;
-  try {
-    return await tauriInvoke<ModelStatusReport>("models_status");
-  } catch {
-    return null;
-  }
+  return tauriInvoke<ModelStatusReport>("models_status", { modelRoot: modelRoot.trim() || null });
 }
 
-export async function startModelDownload(components: string[]): Promise<void> {
+export async function startModelDownload(components: string[], modelRoot: string): Promise<void> {
   if (!isTauriEnv()) return;
-  await tauriInvoke<void>("models_download", { components });
+  await tauriInvoke<void>("models_download", { components, modelRoot: modelRoot.trim() || null });
 }
 
 export async function cancelModelDownload(): Promise<void> {

@@ -44,7 +44,8 @@ export function App() {
     );
   });
   const [modelRoot, setModelRoot] = useState<string>(() => {
-    return localStorage.getItem("locavatar.modelRoot") || "";
+    const saved = localStorage.getItem("locavatar.modelRoot")?.trim();
+    return saved && saved !== LEGACY_LINUX_MODEL_ROOT ? saved : "";
   });
   const [launcher, setLauncher] = useState<LauncherConfig>(() => {
     try {
@@ -101,9 +102,8 @@ export function App() {
   }, [endpoint]);
 
   useEffect(() => {
-    if (modelRoot) {
-      localStorage.setItem("locavatar.modelRoot", modelRoot);
-    }
+    if (modelRoot.trim()) localStorage.setItem("locavatar.modelRoot", modelRoot.trim());
+    else localStorage.removeItem("locavatar.modelRoot");
   }, [modelRoot]);
 
   useEffect(() => {
@@ -171,25 +171,35 @@ export function App() {
     void refreshLocalVoices();
   }, [refreshLocalVoices]);
 
+  // A foreground refresh after applying a portrait supersedes an older poll.
+  const statusRequest = useRef(0);
   const refreshStatus = useCallback(async () => {
+    const ticket = ++statusRequest.current;
     try {
       const st = await fetchStatus(endpoint);
+      if (ticket !== statusRequest.current) return;
       setStatus(st);
       setOnline(true);
-      if (st.voice && !activeVoice) {
-        setActiveVoice(st.voice);
-      }
+      if (st.voice) setActiveVoice((current) => current || st.voice || "");
     } catch {
-      setOnline(false);
+      if (ticket === statusRequest.current) setOnline(false);
     }
-  }, [endpoint, activeVoice]);
+  }, [endpoint]);
 
   useEffect(() => {
-    void refreshStatus();
-    const timer = window.setInterval(() => {
-      void refreshStatus();
-    }, 3000);
-    return () => window.clearInterval(timer);
+    // Serialise periodic polls so a slow but healthy backend isn't starved.
+    let active = true;
+    let timer: number | undefined;
+    async function poll() {
+      await refreshStatus();
+      if (active) timer = window.setTimeout(poll, 3000);
+    }
+    void poll();
+    return () => {
+      active = false;
+      ++statusRequest.current;
+      window.clearTimeout(timer);
+    };
   }, [refreshStatus]);
 
   // The backend lives on localhost and is owned by this app, so start it once
@@ -197,7 +207,7 @@ export function App() {
   const autoStarted = useRef(false);
   const forceRetry = useRef(false);
   useEffect(() => {
-    if (!isTauriEnv() || autoStarted.current || !requiredModelsReady || !modelRoot) return;
+    if (!isTauriEnv() || autoStarted.current || !requiredModelsReady || !modelRoot.trim()) return;
     if (online && !forceRetry.current) return;
     autoStarted.current = true;
     forceRetry.current = false;
@@ -211,7 +221,7 @@ export function App() {
             /[\\/]build[\\/]vidu_generate\.exe$/i.test(launcher.enginePath)
               ? defaults?.engine_path ?? launcher.enginePath
               : launcher.enginePath,
-          model_root: modelRoot,
+          model_root: modelRoot.trim(),
           // Absolute paths: the raw defaults are relative to the repo root and
           // do not resolve once the app runs from another working directory.
           image_path: defaults?.image_path ?? launcher.imagePath,
@@ -280,7 +290,7 @@ export function App() {
         : (zh ? "本地待命" : "Standby");
 
   return (
-    <StartupGate locale={locale} onRequiredModelsReady={setRequiredModelsReady} onVideoEngineAvailable={setVideoAvailable}>
+    <StartupGate locale={locale} modelRoot={modelRoot} onRequiredModelsReady={setRequiredModelsReady} onVideoEngineAvailable={setVideoAvailable}>
     <div className="demo-shell">
       {/* Minimal Web-Demo-style Top Bar (doubles as Tauri frameless title bar) */}
       <header
@@ -433,7 +443,14 @@ export function App() {
           onSelectVoice={handleSelectVoice}
           onRefreshVoices={() => void refreshLocalVoices()}
           platform={platform}
-          onClose={() => setSettingsOpen(false)}
+          onClose={() => {
+            setSettingsOpen(false);
+            if (!modelRoot.trim()) {
+              void getDefaultPaths().then((defaults) => {
+                if (defaults) setModelRoot((current) => current.trim() || defaults.model_root);
+              });
+            }
+          }}
         />
       )}
     </div>

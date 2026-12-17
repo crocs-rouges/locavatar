@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Download, Loader2, X } from "lucide-react";
 import { Locale } from "../lib/i18n";
 import {
@@ -33,11 +33,13 @@ function speed(bytesPerSecond: number): string {
  */
 export function StartupGate({
   locale,
+  modelRoot,
   children,
   onRequiredModelsReady,
   onVideoEngineAvailable,
 }: {
   locale: Locale;
+  modelRoot: string;
   children: ReactNode;
   onRequiredModelsReady: (ready: boolean) => void;
   onVideoEngineAvailable: (available: boolean) => void;
@@ -51,11 +53,31 @@ export function StartupGate({
   const [error, setError] = useState<string | null>(null);
   const [skipped, setSkipped] = useState(false);
 
+  // Keep startup checks pinned to one directory until explicit retry. Typing
+  // a path in Settings must not remount the workspace or start downloads.
+  const scanRoot = useRef(modelRoot);
+  const scanRequest = useRef(0);
   const refresh = useCallback(async () => {
-    const next = await getModelStatus();
-    setStatus(next);
-    setLoading(false);
+    const ticket = ++scanRequest.current;
+    try {
+      const next = await getModelStatus(scanRoot.current);
+      if (ticket === scanRequest.current) setStatus(next);
+    } catch (e) {
+      if (ticket !== scanRequest.current) return;
+      setStatus(null);
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      if (ticket === scanRequest.current) setLoading(false);
+    }
   }, []);
+
+  function rescan() {
+    scanRoot.current = modelRoot;
+    setError(null);
+    setSkipped(false);
+    setLoading(true);
+    void refresh();
+  }
 
   useEffect(() => {
     if (!isTauriEnv()) {
@@ -78,6 +100,7 @@ export function StartupGate({
       stopFinished = fn;
     });
     return () => {
+      ++scanRequest.current;
       stopProgress?.();
       stopFinished?.();
     };
@@ -92,7 +115,8 @@ export function StartupGate({
   const engineBlocked = (status?.components ?? []).filter(
     (c) => c.required && !c.ready && blockedByEngine(c.id),
   );
-  const requiredReady = !loading && required.length > 0 && missing.length === 0;
+  const canDownload = status?.can_download !== false;
+  const requiredReady = !skipped && !loading && required.length > 0 && missing.length === 0;
   useEffect(() => {
     onRequiredModelsReady(requiredReady);
     onVideoEngineAvailable(engineReady);
@@ -111,12 +135,12 @@ export function StartupGate({
     : "…";
 
   const begin = async () => {
-    if (!status || busy || !missing.length) return;
+    if (!status || !canDownload || busy || !missing.length) return;
     setProgress(null);
     setError(null);
     setBusy(true);
     try {
-      await startModelDownload(missing.map((c) => c.id));
+      await startModelDownload(missing.map((c) => c.id), scanRoot.current);
     } catch (e) {
       setBusy(false);
       setError(String(e));
@@ -129,11 +153,7 @@ export function StartupGate({
       <div className="deferred-shell">
         <div className="deferred-models">
           <span>{zh ? "模型检查未完成" : "Model setup incomplete"}</span>
-          <button type="button" className="lc-btn-secondary" onClick={() => {
-            setSkipped(false);
-            setLoading(true);
-            void refresh();
-          }}>
+          <button type="button" className="lc-btn-secondary" onClick={rescan}>
             {zh ? "继续检查" : "Resume setup"}
           </button>
         </div>
@@ -150,15 +170,13 @@ export function StartupGate({
               ? (zh ? "正在检查模型文件…" : "Checking model files…")
               : (zh ? "无法读取模型清单" : "Cannot read the model manifest")}
           </div>
+          {!loading && error && <div className="startup-error">{error}</div>}
           {!loading && (
             <div className="startup-actions">
               <button type="button" className="lc-btn-secondary" onClick={() => setSkipped(true)}>
                 {zh ? "稍后" : "Later"}
               </button>
-              <button type="button" data-retry-scan className="lc-btn-primary" onClick={() => {
-                setLoading(true);
-                void refresh();
-              }}>
+              <button type="button" data-retry-scan className="lc-btn-primary" autoFocus onClick={rescan}>
                 {zh ? "重新检查" : "Retry scan"}
               </button>
             </div>
@@ -177,7 +195,9 @@ export function StartupGate({
           </span>
           <div className="startup-titles">
             <div className="startup-title">
-              {zh ? "需要下载模型" : "Model download required"}
+              {canDownload
+                ? (zh ? "需要下载模型" : "Model download required")
+                : (zh ? "所选目录缺少模型" : "Models missing in the selected folder")}
             </div>
             <div className="startup-sub">
               {zh
@@ -244,6 +264,15 @@ export function StartupGate({
             ))}
         </div>
 
+        {!canDownload && (
+          <div className="startup-error" role="alert">
+            <div style={{ overflowWrap: "anywhere" }}>{status.root}</div>
+            {zh
+              ? "此目录不支持自动下载。补齐文件后重新检查，或点「稍后」到设置中更换模型目录。"
+              : "Automatic downloads are disabled here. Add the missing files and rescan, or choose Later to change the model folder in Settings."}
+          </div>
+        )}
+
         {busy ? (
           <div className="startup-progress">
             <div className="startup-bar">
@@ -297,11 +326,7 @@ export function StartupGate({
             </button>
           ) : null}
           {!busy && (
-            <button type="button" className="lc-btn-secondary" data-retry-scan onClick={() => {
-              setError(null);
-              setLoading(true);
-              void refresh();
-            }}>
+            <button type="button" className="lc-btn-secondary" data-retry-scan onClick={rescan}>
               {zh ? "重新检查" : "Rescan"}
             </button>
           )}
@@ -309,7 +334,7 @@ export function StartupGate({
             type="button"
             className="lc-btn-primary"
             onClick={() => void begin()}
-            disabled={busy}
+            disabled={busy || !canDownload}
           >
             {busy ? <Loader2 size={14} className="spin" /> : null}
             {busy
