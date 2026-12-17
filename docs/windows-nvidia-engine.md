@@ -82,3 +82,22 @@ ffprobe -v error -show_entries stream=codec_name,width,height,nb_frames,r_frame_
 ## 5. 桌面集成边界
 
 当前开发树产物在 `build-win\bin`；桌面端 Windows 默认查找 `build\vidu_generate.exe`，且自动启动可能优先取默认路径。要集成时需一并配置上述三个产物、运行时 DLL、实际模型根目录与可写输出目录，并持续消费 worker 的 stderr。桌面初始化成功或播放 mock 不能代替上述检测。桌面自检、TTS/ASR、NanoVSR 超分、完整安装包和其他平台不在本次引擎验收范围。
+
+## 6. 桌面文字 / 语音验收（不需要 LLM）
+
+默认可选「文字」，启动该模式不会请求麦克风。选择「语音」才请求麦克风；未授权、没有设备或采集断开，可以回文字。两类输入经同一条回复、MOSS TTS 和原生视频链路。没有 LLM 配置时，使用本地固定回复逻辑；可以直接输入「你好」验证。本地文字不需要安装 SenseVoice 或 Silero，语音识别才需要它们；**语音输出仍需 MOSS TTS**。每次视频回复当前最长 12 秒。
+
+Windows 开发树会优先查找 `build-win\bin` 的三件引擎产物。桌面使用的模型根路径可由当前启动进程的 `LOCAVATAR_MODEL_ROOT` 指定（默认 `%APPDATA%\LocAvatar\models`）；不复制、不覆盖现有模型。模型清单将 TTS 必需文件和 ASR/VAD 可选文件分开，因此缺少语音输入资产不会卡在首启下载。台词同时从 WebSocket 发 `reply_text`，引擎错误单独由 `turn_error` 报告；只有实际原生帧完成才会报告 `rendered.source=native`。没有视频引擎时可以发 `poster`，不算 CUDA 验收通过。
+
+从仓库根目录可启动同一真实 Rust 服务做无头验收。需要上文的 PATH、已编译引擎、完整 TTS 及 CUDA 视频权重（ASR/VAD 可省）。如离线构建找不到 ORT，请把 `ORT_LIB_LOCATION` 指到现有 ONNX Runtime 的 `onnxruntime.lib` 所在目录，不要指到 CUDA 或模型目录。
+
+```bat
+set "LOCAVATAR_SMOKE_ENGINE=%CD%\build-win\bin\vidu_generate.exe"
+set "LOCAVATAR_SMOKE_MODELS=%MODELS%"
+set "LOCAVATAR_SMOKE_PORTRAIT=%CD%\assets\demo\avatar_example_image.png"
+set "LOCAVATAR_SMOKE_WORK=%CD%\build-win\desktop-smoke"
+set "LOCAVATAR_SMOKE_PORT=18915"
+cargo test --manifest-path apps\desktop\src-tauri\Cargo.toml --locked --release --lib serve_real_desktop_backend -- --ignored --nocapture
+```
+
+等待窗口输出端口，连接 `ws://127.0.0.1:18915/api/avatar-live/native-ws`，发送 `{"type":"start","mode":"text","language":"zh"}`，收到 `ready.mode=text` 后发送 `{"type":"text","text":"你好"}`，全程不发麦克风二进制。检查原始输入、文字回复和媒体成功事件；原生媒体在 speaking/rendered 之间应有不同 RGB 帧、每帧 8000 字节的 48 kHz 双声道 PCM（至少一帧非静音）、总帧数与 rendered 一致。用完整模型根复测语音时选 `mode=voice`，传 16 kHz 单声道 s16le PCM 及末尾静音；应经过 VAD、SenseVoice 后进入同一回复链。终止测试服务后再启动下一实例，以免两个 worker 同时占满显存。

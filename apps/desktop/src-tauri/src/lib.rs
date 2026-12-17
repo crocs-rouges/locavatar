@@ -358,7 +358,10 @@ fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 }
 
 fn models_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    Ok(app_data_dir(app)?.join("models"))
+    match std::env::var_os("LOCAVATAR_MODEL_ROOT").filter(|path| !path.is_empty()) {
+        Some(path) => Ok(PathBuf::from(path)),
+        None => Ok(app_data_dir(app)?.join("models")),
+    }
 }
 
 fn manifest_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -435,10 +438,19 @@ fn models_cancel(state: State<'_, ModelsState>) -> Result<(), String> {
 fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
     let root = find_project_root();
     let data_dir = app_data_dir(&app).unwrap_or_else(|_| root.join(".locavatar"));
-    let model_root = data_dir.join("models");
+    let model_root = models_root(&app).unwrap_or_else(|_| data_dir.join("models"));
     let work_dir = data_dir.join("work");
     let engine_path = if cfg!(target_os = "windows") {
-        root.join("build").join("vidu_generate.exe")
+        let legacy = root.join("build").join("vidu_generate.exe");
+        let native = root.join("build-win").join("bin");
+        if native.join("vidu_generate.exe").is_file()
+            && native.join("vidu_worker.dll").is_file()
+            && native.join("vidu-tokenizer.exe").is_file()
+        {
+            native.join("vidu_generate.exe")
+        } else {
+            legacy
+        }
     } else {
         root.join("build-sm75").join("vidu_generate")
     };

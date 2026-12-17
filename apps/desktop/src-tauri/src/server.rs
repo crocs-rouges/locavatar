@@ -13,7 +13,7 @@ use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -167,19 +167,28 @@ impl NativeEngineState {
         let moss_dir = self.paths.model_root.join("tts").join("moss-tts-nano-onnx");
         let voices_dir = self.paths.work_dir.join("voices");
         self.log("Loading MOSS-TTS-Nano ONNX...").await;
-        let tts = MossTts::load(&moss_dir, &voices_dir)
-            .map_err(|e| format!("{e} (moss_dir={})", moss_dir.display()))?;
-        *self.current_voice.write().await = tts.default_voice.clone();
-        *self.tts.lock().await = Some(tts);
-
-        let asr_dir = self.paths.model_root.join("asr").join("sensevoice-small-int8");
-        self.log("Loading SenseVoice ASR ONNX...").await;
-        let asr = SenseVoiceAsr::load(&asr_dir)
-            .map_err(|e| format!("{e} (asr_dir={})", asr_dir.display()))?;
-        *self.asr.lock().await = Some(asr);
+        match tokio::task::spawn_blocking(move || MossTts::load(&moss_dir, &voices_dir)).await {
+            Ok(Ok(tts)) => {
+                *self.current_voice.write().await = tts.default_voice.clone();
+                *self.tts.lock().await = Some(tts);
+            }
+            Ok(Err(error)) => self.log(format!("TTS unavailable; text can still reply: {error}")).await,
+            Err(error) => self.log(format!("TTS initialization task failed: {error}")).await,
+        }
 
         *self.phase.write().await = "ready".to_string();
         self.log("LocAvatar native engine ready.").await;
+        Ok(())
+    }
+
+    async fn ensure_voice_asr(&self) -> Result<(), String> {
+        let mut asr = self.asr.lock().await;
+        if asr.is_none() {
+            let dir = self.paths.model_root.join("asr").join("sensevoice-small-int8");
+            *asr = Some(tokio::task::spawn_blocking(move || SenseVoiceAsr::load(&dir))
+                .await
+                .map_err(|e| e.to_string())??);
+        }
         Ok(())
     }
 
@@ -571,12 +580,20 @@ fn pack_av_frame(width: u32, height: u32, rgb: &[u8], pcm: &[u8]) -> Vec<u8> {
     pkt
 }
 
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum InputMode {
+    Text,
+    Voice,
+}
+
 #[derive(Deserialize)]
 struct WsControlMsg {
     #[serde(rename = "type")]
     msg_type: String,
     language: Option<String>,
     llm: Option<DialogueConfig>,
+    mode: Option<InputMode>,
     /// Payload for `{"type":"text"}` turns.
     text: Option<String>,
 }
@@ -676,6 +693,218 @@ async fn handle_native_ws(
     ws.on_upgrade(move |socket| run_ws_session(socket, st))
 }
 
+async fn send_event(tx: &mpsc::Sender<Message>, json: serde_json::Value) {
+    let _ = tx.send(Message::Text(json.to_string())).await;
+}
+
+fn render_duration(stereo_samples: usize) -> f64 {
+    let seconds = stereo_samples as f64 / (2.0 * TTS_SAMPLE_RATE as f64);
+    (((seconds + 0.20) * 2.0).ceil() / 2.0).clamp(1.0, 12.0)
+}
+
+fn prepare_driving_audio(pcm: &mut Vec<i16>) -> f64 {
+    let duration = render_duration(pcm.len());
+    // The native worker requires the file to cover the complete half-second
+    // grid. Preserve samples in the window and supply actual zero-valued PCM,
+    // rather than asking FFmpeg/the CUDA worker to invent a silent tail.
+    pcm.resize((duration * f64::from(TTS_SAMPLE_RATE)) as usize * 2, 0);
+    duration
+}
+
+/// Both post-ASR text and typed text use this path. Deliver the text independently
+/// of audio/video availability and only report a native render after the worker
+/// actually sends frames and finishes the request.
+async fn reply_turn(
+    st: &Arc<NativeEngineState>,
+    tx: &mpsc::Sender<Message>,
+    playing: &AtomicBool,
+    input: &str,
+    language: &str,
+    dialogue: Option<&DialogueConfig>,
+) {
+    playing.store(true, Ordering::Relaxed);
+    send_event(tx, serde_json::json!({"type": "transcript", "text": input})).await;
+    let llm_start = Instant::now();
+    let reply = if let Some(config) = dialogue {
+        compose_reply(config, input, language)
+            .await
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| {
+                if language == "zh" { "抱歉，暂时无法回复。".into() }
+                else { "Sorry, I couldn't reply just now.".into() }
+            })
+    } else if language == "zh" {
+        format!("你说的是：{}", input)
+    } else {
+        format!("You said: {}", input)
+    };
+    let llm_ms = llm_start.elapsed().as_millis();
+    send_event(tx, serde_json::json!({"type": "reply_text", "text": reply})).await;
+
+    if let Err(error) = render_reply(st.clone(), tx.clone(), reply, llm_ms).await {
+        st.log(format!("Reply media unavailable: {error}")).await;
+        send_event(tx, serde_json::json!({"type": "turn_error", "message": error})).await;
+    }
+    playing.store(false, Ordering::Relaxed);
+    send_event(tx, serde_json::json!({"type": "idle"})).await;
+}
+
+async fn render_reply(
+    st: Arc<NativeEngineState>,
+    tx: mpsc::Sender<Message>,
+    reply: String,
+    llm_ms: u128,
+) -> Result<(), String> {
+    let voice = st.current_voice.read().await.clone();
+    let media = st.clone();
+    let tx_frames = tx.clone();
+    let (source, total_frames, render_ms) = tokio::task::spawn_blocking(move || {
+        let tts_start = Instant::now();
+        let mut pcm = media.tts.blocking_lock().as_mut()
+            .ok_or("Voice output is not available; the text reply is still shown.")?
+            .synthesize(&reply, &voice)?;
+        if pcm.is_empty() || pcm.len() % 2 != 0 {
+            return Err("TTS returned no usable stereo audio.".to_string());
+        }
+        let tts_ms = tts_start.elapsed().as_millis();
+        let duration = prepare_driving_audio(&mut pcm);
+        let start = Instant::now();
+        let tx = tx_frames;
+        let speak = |first| {
+            let _ = tx.blocking_send(Message::Text(serde_json::json!({
+                "type": "speaking", "llm_ms": llm_ms, "tts_ms": tts_ms, "vidu_first_ms": first
+            }).to_string()));
+        };
+
+        let mut workers = media.worker.blocking_lock();
+        if let Some(worker) = workers.as_mut() {
+            let id = media.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let wav = media.paths.work_dir.join(format!("turn-{id}.wav"));
+            std::fs::write(&wav, encode_wav_stereo_48k(&pcm)?)
+                .map_err(|e| format!("Could not write reply audio: {e}"))?;
+            let width = worker.width;
+            let height = worker.height;
+            let frame_rgb = width as usize * height as usize * 3;
+            let frame_pcm = TTS_SAMPLE_RATE as usize * 4 / FPS as usize;
+            let mut frames = 0;
+            let mut disconnected = false;
+            let result = worker.render_stream(id, duration, false, 42, Some(&wav.to_string_lossy()), |chunk| {
+                if chunk.count == 0 || chunk.rgb.len() != chunk.count * frame_rgb ||
+                    chunk.pcm.len() != chunk.count * frame_pcm {
+                    return Err("Native video returned an invalid media payload.".to_string());
+                }
+                if frames == 0 {
+                    speak(Some(start.elapsed().as_millis()));
+                }
+                for (rgb, pcm) in chunk.rgb.chunks_exact(frame_rgb).zip(chunk.pcm.chunks_exact(frame_pcm)) {
+                    if !disconnected {
+                        disconnected = tx.blocking_send(Message::Binary(pack_av_frame(width, height, rgb, pcm))).is_err();
+                    }
+                    frames += 1;
+                }
+                // Drain the worker even if this client disconnected so a later
+                // session never reads half of an earlier binary response.
+                Ok(())
+            });
+            let _ = std::fs::remove_file(wav);
+            match result {
+                Ok(false) if frames == (duration * FPS as f64) as usize => {
+                    return Ok(("native", frames, start.elapsed().as_millis()));
+                }
+                Ok(_) => return Err("Native video did not finish rendering the reply.".to_string()),
+                Err(error) => {
+                    // A failed worker may have left partial bytes in its pipe.
+                    workers.take();
+                    return Err(error);
+                }
+            }
+        }
+
+        // Only an explicitly unavailable worker uses the poster/audio path.
+        drop(workers);
+        let (width, height) = *media.output_dims.blocking_read();
+        let poster = std::fs::read(media.portrait_png.blocking_read().clone()).ok();
+        let base = mock_source(width, height, poster.as_deref());
+        let rgb = mock_frame(&base, width, height, 0);
+        let frame_samples = TTS_SAMPLE_RATE as usize * 2 / FPS as usize;
+        let frames = (duration * FPS as f64) as usize;
+        let mut sent = 0;
+        speak(None);
+        for frame in 0..frames {
+            let start = frame * frame_samples;
+            let mut audio = vec![0u8; frame_samples * 2];
+            for (dst, sample) in audio.chunks_exact_mut(2).zip(pcm.iter().skip(start).take(frame_samples)) {
+                dst.copy_from_slice(&sample.to_le_bytes());
+            }
+            if tx.blocking_send(Message::Binary(pack_av_frame(width, height, &rgb, &audio))).is_err() {
+                break;
+            }
+            sent += 1;
+        }
+        Ok(("poster", sent, start.elapsed().as_millis()))
+    }).await.map_err(|e| e.to_string())??;
+
+    send_event(&tx, serde_json::json!({
+        "type": "rendered", "source": source, "total_frames": total_frames, "render_ms": render_ms,
+    })).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_uses_stereo_frames_and_native_half_second_windows() {
+        let sr = TTS_SAMPLE_RATE as usize * 2;
+        assert_eq!(render_duration(sr / 4), 1.0);
+        assert_eq!(render_duration(sr), 1.5);
+        assert_eq!(render_duration(sr + sr / 3), 2.0);
+        assert_eq!(render_duration(sr * 15), 12.0);
+    }
+
+    #[test]
+    fn pads_pcm_to_the_entire_worker_window() {
+        let sr = TTS_SAMPLE_RATE as usize * 2;
+        let mut pcm = vec![123; sr + 2];
+        assert_eq!(prepare_driving_audio(&mut pcm), 1.5);
+        assert_eq!(pcm.len(), sr * 3 / 2);
+        assert!(pcm[..sr + 2].iter().all(|&sample| sample == 123));
+        assert!(pcm[sr + 2..].iter().all(|&sample| sample == 0));
+    }
+
+    // Manual integration fixture. Uses the same TTS, ASR, CUDA worker and
+    // loopback WS routes as desktop; no seeded reply, mock server or microphone.
+    // Run with --ignored --nocapture and use a dedicated local test directory.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires local TTS, CUDA engine and model weights"]
+    async fn serve_real_desktop_backend() {
+        let path = |key| PathBuf::from(std::env::var_os(key).expect(key));
+        let paths = EnginePaths {
+            engine_path: path("LOCAVATAR_SMOKE_ENGINE"),
+            model_root: path("LOCAVATAR_SMOKE_MODELS"),
+            image_path: path("LOCAVATAR_SMOKE_PORTRAIT"),
+            work_dir: path("LOCAVATAR_SMOKE_WORK"),
+        };
+        let port = std::env::var("LOCAVATAR_SMOKE_PORT").unwrap().parse().unwrap();
+        let state = NativeEngineState::new(paths);
+        state.initialize().await.unwrap();
+        assert!(state.worker.lock().await.is_some(), "native CUDA required");
+        assert!(state.tts.lock().await.is_some(), "real MOSS TTS required");
+        println!("accepted desktop models; websocket port {port}");
+        start_http_server(state, port).await.unwrap();
+    }
+
+    #[test]
+    fn mode_is_optional_and_can_select_text_without_audio() {
+        let legacy: WsControlMsg = serde_json::from_str(r#"{"type":"start"}"#).unwrap();
+        let text: WsControlMsg = serde_json::from_str(r#"{"type":"start","mode":"text"}"#).unwrap();
+        assert!(legacy.mode.is_none());
+        assert!(text.mode == Some(InputMode::Text));
+    }
+}
+
 async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
     st.active_session.store(true, Ordering::Relaxed);
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -689,7 +918,9 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
         }
     });
 
-    let mut vad = SileroVad::load(&st.vad_path).ok();
+    let mut vad = None;
+    // No VAD, ASR, or microphone input before the client selects voice.
+    let mut mode: Option<InputMode> = None;
     let mut language = "zh".to_string();
     let mut llm_cfg: Option<DialogueConfig> = None;
 
@@ -774,328 +1005,95 @@ async fn run_ws_session(socket: WebSocket, st: Arc<NativeEngineState>) {
                             language = l;
                         }
                         llm_cfg = ctrl.llm;
-                        let _ = out_tx.send(Message::Text(r#"{"type":"ready"}"#.to_string())).await;
-                    } else if ctrl.msg_type == "text" {
-                        // Typed turn: same reply path as speech, but without ASR.
-                        let user_text = ctrl.text.unwrap_or_default().trim().to_string();
-                        if !user_text.is_empty() {
-                            let _ = out_tx
-                                .send(Message::Text(r#"{"type":"endpoint"}"#.to_string()))
-                                .await;
-                            let ev_user =
-                                serde_json::json!({"type": "transcript", "text": user_text});
-                            let _ = out_tx.send(Message::Text(ev_user.to_string())).await;
-                            let reply_text = if let Some(cfg) = llm_cfg.as_ref() {
-                                compose_reply(cfg, &user_text, &language)
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        if language == "zh" {
-                                            "我没听清，能再说一次吗？".to_string()
-                                        } else {
-                                            "Sorry, could you say that again?".to_string()
-                                        }
-                                    })
-                            } else if language == "zh" {
-                                format!("你说的是：{}", user_text)
+                        vad_buf.clear();
+                        speech_buf.clear();
+                        in_speech = false;
+                        silence_samples = 0;
+                        last_partial = Instant::now();
+                        vad = None;
+                        let mut voice_unavailable = None;
+                        let mut requested = ctrl.mode.unwrap_or(InputMode::Voice);
+                        if requested == InputMode::Voice {
+                            if let Err(error) = st.ensure_voice_asr().await {
+                                st.log(format!("Voice recognition unavailable: {error}")).await;
+                                voice_unavailable = Some("Voice recognition is not available. You can still type.");
+                                requested = InputMode::Text;
                             } else {
-                                format!("You said: {}", user_text)
-                            };
-                            let ev_reply =
-                                serde_json::json!({"type": "reply_text", "text": reply_text});
-                            let _ = out_tx.send(Message::Text(ev_reply.to_string())).await;
-
-                            // Speak the reply: TTS audio plus video frames, so a typed
-                            // turn behaves like a spoken one. Without an engine the
-                            // frames come from the same synthetic source as idle.
-                            let voice_id = st.current_voice.read().await.clone();
-                            let tts_pcm = {
-                                let mut guard = st.tts.lock().await;
-                                match guard.as_mut() {
-                                    Some(tts) => tts.synthesize(&reply_text, &voice_id).unwrap_or_default(),
-                                    None => Vec::new(),
-                                }
-                            };
-
-                            if !tts_pcm.is_empty() {
-                                let pcm_bytes: Vec<u8> = tts_pcm
-                                    .iter()
-                                    .flat_map(|s| s.to_le_bytes())
-                                    .collect();
-                                let dur = ((pcm_bytes.len() / 2) as f64
-                                    / (TTS_SAMPLE_RATE as f64))
-                                    .clamp(0.6, 12.0);
-                                playing_reply.store(true, Ordering::Relaxed);
-                                let _ = out_tx
-                                    .send(Message::Text(
-                                        serde_json::json!({"type":"speaking"}).to_string(),
-                                    ))
-                                    .await;
-
-                                let mut used_worker = false;
-                                if let Some(worker) = st.worker.lock().await.as_mut() {
-                                    let wav_path = st.paths.work_dir.join("turn_audio.wav");
-                                    if let Ok(bytes) = encode_wav_stereo_48k(&tts_pcm) {
-                                        let _ = std::fs::write(&wav_path, bytes);
-                                        let req_id =
-                                            st.next_req_id.fetch_add(1, Ordering::Relaxed);
-                                        let ww = worker.width;
-                                        let wh = worker.height;
-                                        let frame_rgb = (ww * wh * 3) as usize;
-                                        let frame_pcm = 8000usize;
-                                        let wav_str = wav_path.to_string_lossy().to_string();
-                                        let tx_w = out_tx.clone();
-                                        let _ = worker.render_stream(
-                                            req_id,
-                                            dur,
-                                            false,
-                                            42,
-                                            Some(&wav_str),
-                                            |chunk| {
-                                                for f in 0..chunk.count {
-                                                    let r0 = f * frame_rgb;
-                                                    let r1 = r0 + frame_rgb;
-                                                    let p0 = f * frame_pcm;
-                                                    let p1 = p0 + frame_pcm;
-                                                    if r1 <= chunk.rgb.len() {
-                                                        let pcm_slice = if p1 <= chunk.pcm.len() {
-                                                            &chunk.pcm[p0..p1]
-                                                        } else {
-                                                            &[]
-                                                        };
-                                                        let pkt = pack_av_frame(
-                                                            ww,
-                                                            wh,
-                                                            &chunk.rgb[r0..r1],
-                                                            pcm_slice,
-                                                        );
-                                                        let _ = tx_w.try_send(Message::Binary(pkt));
-                                                    }
-                                                }
-                                                Ok(())
-                                            },
-                                        );
-                                        used_worker = true;
-                                    }
-                                }
-
-                                if !used_worker {
-                                    let (mw, mh) = *st.output_dims.read().await;
-                                    if mw > 0 && mh > 0 {
-                                        let portrait =
-                                            std::fs::read(st.portrait_png.read().await.clone()).ok();
-                                        let base = mock_source(mw, mh, portrait.as_deref());
-                                        let frames =
-                                            ((dur * FPS as f64) as usize).max(1);
-                                        let per = (pcm_bytes.len() / frames).max(2);
-                                        for i in 0..frames {
-                                            let rgb = mock_frame(&base, mw, mh, i * 2);
-                                            let p0 = i * per;
-                                            let p1 = ((i + 1) * per).min(pcm_bytes.len());
-                                            let pkt = pack_av_frame(mw, mh, &rgb, &pcm_bytes[p0..p1]);
-                                            if out_tx
-                                                .send(Message::Binary(pkt))
-                                                .await
-                                                .is_err()
-                                            {
-                                                break;
-                                            }
-                                            tokio::time::sleep(std::time::Duration::from_micros(
-                                                1_000_000 / FPS,
-                                            ))
-                                            .await;
-                                        }
-                                    }
-                                }
-
-                                playing_reply.store(false, Ordering::Relaxed);
-                                let _ = out_tx
-                                    .send(Message::Text(
-                                        serde_json::json!({"type":"rendered"}).to_string(),
-                                    ))
-                                    .await;
+                                let path = st.vad_path.clone();
+                                vad = tokio::task::spawn_blocking(move || SileroVad::load(&path).ok())
+                                    .await.ok().flatten();
                             }
-
-                            let _ = out_tx
-                                .send(Message::Text(r#"{"type":"idle"}"#.to_string()))
-                                .await;
+                        }
+                        mode = Some(requested);
+                        send_event(&out_tx, serde_json::json!({
+                            "type": "ready", "mode": requested,
+                            "voice_unavailable": voice_unavailable,
+                        })).await;
+                    } else if ctrl.msg_type == "text" && mode.is_some() {
+                        let input = ctrl.text.as_deref().unwrap_or_default().trim();
+                        if input.chars().count() > 2000 {
+                            send_event(&out_tx, serde_json::json!({
+                                "type": "turn_error", "message": "Please enter at most 2000 characters.",
+                            })).await;
+                            send_event(&out_tx, serde_json::json!({"type": "idle"})).await;
+                        } else if !input.is_empty() {
+                            send_event(&out_tx, serde_json::json!({"type": "endpoint"})).await;
+                            reply_turn(&st, &out_tx, &playing_reply, input, &language, llm_cfg.as_ref()).await;
                         }
                     } else if ctrl.msg_type == "stop" {
                         break;
                     }
                 }
             }
-            Message::Binary(pcm_bytes) => {
-                for chunk in pcm_bytes.chunks_exact(2) {
-                    let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-                    vad_buf.push(s);
-                    if in_speech {
-                        speech_buf.push(s);
-                    }
-                }
-
+            Message::Binary(pcm_bytes) if mode == Some(InputMode::Voice) => {
+                vad_buf.extend(pcm_bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])));
                 while vad_buf.len() >= VAD_CHUNK {
                     let block: Vec<i16> = vad_buf.drain(..VAD_CHUNK).collect();
                     let is_speech = if let Some(v) = vad.as_mut() {
                         v.process_chunk(&block).unwrap_or(false)
                     } else {
                         let rms = (block.iter().map(|&x| (x as f32).powi(2)).sum::<f32>()
-                            / (VAD_CHUNK as f32))
-                            .sqrt();
+                            / (VAD_CHUNK as f32)).sqrt();
                         rms > 300.0
                     };
 
+                    if is_speech && !in_speech {
+                        in_speech = true;
+                        speech_buf.clear();
+                        send_event(&out_tx, serde_json::json!({"type": "listening"})).await;
+                    }
+                    if !in_speech {
+                        continue;
+                    }
+
+                    speech_buf.extend_from_slice(&block);
                     if is_speech {
-                        if !in_speech {
-                            in_speech = true;
-                            silence_samples = 0;
-                            speech_buf.clear();
-                            speech_buf.extend_from_slice(&block);
-                            let _ = out_tx
-                                .send(Message::Text(r#"{"type":"listening"}"#.to_string()))
-                                .await;
-                        }
                         silence_samples = 0;
-                    } else if in_speech {
+                    } else {
                         silence_samples += VAD_CHUNK;
                         if last_partial.elapsed().as_millis() > 350 && speech_buf.len() >= 4800 {
                             last_partial = Instant::now();
                             if let Some(asr) = st.asr.lock().await.as_mut() {
                                 if let Ok(txt) = asr.transcribe(&speech_buf, &language) {
                                     if !txt.is_empty() {
-                                        let ev = serde_json::json!({"type": "partial", "text": txt});
-                                        let _ = out_tx.send(Message::Text(ev.to_string())).await;
+                                        send_event(&out_tx, serde_json::json!({"type": "partial", "text": txt})).await;
                                     }
                                 }
                             }
                         }
+                    }
 
-                        if silence_samples >= 6400 || speech_buf.len() >= 16000 * 12 {
-                            in_speech = false;
-                            let utterance = std::mem::take(&mut speech_buf);
-                            let _ = out_tx
-                                .send(Message::Text(r#"{"type":"endpoint"}"#.to_string()))
-                                .await;
-
-                            let mut user_text = String::new();
-                            if let Some(asr) = st.asr.lock().await.as_mut() {
-                                if let Ok(txt) = asr.transcribe(&utterance, &language) {
-                                    user_text = txt;
-                                }
-                            }
-                            if user_text.is_empty() {
-                                let _ = out_tx
-                                    .send(Message::Text(r#"{"type":"idle"}"#.to_string()))
-                                    .await;
-                                continue;
-                            }
-
-                            let ev_user = serde_json::json!({"type": "transcript", "text": user_text});
-                            let _ = out_tx.send(Message::Text(ev_user.to_string())).await;
-
-                            let t_llm0 = Instant::now();
-                            let reply_text = if let Some(cfg) = llm_cfg.as_ref() {
-                                compose_reply(cfg, &user_text, &language)
-                                    .await
-                                    .unwrap_or_else(|_| {
-                                        if language == "zh" {
-                                            "我听到了，请继续说。".to_string()
-                                        } else {
-                                            "I heard you, please go on.".to_string()
-                                        }
-                                    })
-                            } else if language == "zh" {
-                                format!("你说的是：{}", user_text)
-                            } else {
-                                format!("You said: {}", user_text)
-                            };
-                            let llm_ms = t_llm0.elapsed().as_millis();
-
-                            let ev_reply = serde_json::json!({"type": "reply_text", "text": reply_text});
-                            let _ = out_tx.send(Message::Text(ev_reply.to_string())).await;
-
-                            let t_tts0 = Instant::now();
-                            let voice_id = st.current_voice.read().await.clone();
-                            let tts_pcm = {
-                                let mut g = st.tts.lock().await;
-                                match g.as_mut() {
-                                    Some(tts) => tts.synthesize(&reply_text, &voice_id).unwrap_or_default(),
-                                    None => Vec::new(),
-                                }
-                            };
-                            let tts_ms = t_tts0.elapsed().as_millis();
-
-                            if !tts_pcm.is_empty() {
-                                let wav_bytes = encode_wav_stereo_48k(&tts_pcm).unwrap_or_default();
-                                let wav_path = st.paths.work_dir.join("turn_audio.wav");
-                                let _ = std::fs::write(&wav_path, wav_bytes);
-                                let dur = (((tts_pcm.len() / 2) as f64 / (TTS_SAMPLE_RATE as f64) + 0.20) * 2.0)
-                                    .ceil()
-                                    / 2.0;
-                                let dur = dur.clamp(1.0, 12.0);
-
-                                playing_reply.store(true, Ordering::Relaxed);
-                                let t_vidu0 = Instant::now();
-                                let mut first_window_ms: Option<u128> = None;
-                                let mut total_frames = 0usize;
-
-                                if let Some(worker) = st.worker.lock().await.as_mut() {
-                                    let req_id = st.next_req_id.fetch_add(1, Ordering::Relaxed);
-                                    let ww = worker.width;
-                                    let wh = worker.height;
-                                    let frame_rgb = (ww * wh * 3) as usize;
-                                    let frame_pcm = 8000usize;
-                                    let wav_str = wav_path.to_string_lossy().to_string();
-
-                                    let _ = worker.render_stream(
-                                        req_id,
-                                        dur,
-                                        false,
-                                        42,
-                                        Some(&wav_str),
-                                        |chunk| {
-                                            if first_window_ms.is_none() {
-                                                let fw = t_vidu0.elapsed().as_millis();
-                                                first_window_ms = Some(fw);
-                                                let ev = serde_json::json!({
-                                                    "type": "speaking",
-                                                    "llm_ms": llm_ms,
-                                                    "tts_ms": tts_ms,
-                                                    "vidu_first_ms": fw
-                                                });
-                                                let _ = out_tx.try_send(Message::Text(ev.to_string()));
-                                            }
-                                            for f in 0..chunk.count {
-                                                let r0 = f * frame_rgb;
-                                                let r1 = r0 + frame_rgb;
-                                                let p0 = f * frame_pcm;
-                                                let p1 = p0 + frame_pcm;
-                                                if r1 <= chunk.rgb.len() {
-                                                    let pcm_slice = if p1 <= chunk.pcm.len() {
-                                                        &chunk.pcm[p0..p1]
-                                                    } else {
-                                                        &[]
-                                                    };
-                                                    let pkt = pack_av_frame(ww, wh, &chunk.rgb[r0..r1], pcm_slice);
-                                                    let _ = out_tx.try_send(Message::Binary(pkt));
-                                                    total_frames += 1;
-                                                }
-                                            }
-                                            Ok(())
-                                        },
-                                    );
-                                }
-
-                                let render_ms = t_vidu0.elapsed().as_millis();
-                                let ev_done = serde_json::json!({
-                                    "type": "rendered",
-                                    "render_ms": render_ms,
-                                    "total_frames": total_frames
-                                });
-                                let _ = out_tx.send(Message::Text(ev_done.to_string())).await;
-                                playing_reply.store(false, Ordering::Relaxed);
-                            }
-
-                            let _ = out_tx.send(Message::Text(r#"{"type":"idle"}"#.to_string())).await;
+                    if silence_samples >= 6400 || speech_buf.len() >= 16000 * 12 {
+                        in_speech = false;
+                        let utterance = std::mem::take(&mut speech_buf);
+                        send_event(&out_tx, serde_json::json!({"type": "endpoint"})).await;
+                        let input = st.asr.lock().await.as_mut()
+                            .and_then(|asr| asr.transcribe(&utterance, &language).ok())
+                            .unwrap_or_default();
+                        if input.trim().is_empty() {
+                            send_event(&out_tx, serde_json::json!({"type": "idle"})).await;
+                        } else {
+                            reply_turn(&st, &out_tx, &playing_reply, input.trim(), &language, llm_cfg.as_ref()).await;
                         }
                     }
                 }
