@@ -40,7 +40,7 @@ export function App() {
   const [endpoint, setEndpoint] = useState<string>(() => {
     return (
       localStorage.getItem("locavatar.endpoint") ??
-      (isTauriEnv() ? "http://127.0.0.1:8894" : "")
+      (isTauriEnv() ? (import.meta.env.MODE === "nvidia" ? "http://127.0.0.1:18894" : "http://127.0.0.1:8894") : "")
     );
   });
   const [modelRoot, setModelRoot] = useState<string>(() => {

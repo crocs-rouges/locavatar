@@ -1,7 +1,7 @@
 {
     "schema":  1,
     "repo":  "locraftapp/vidu-s3-avatar-mini-int4",
-    "revision":  "main",
+    "revision":  "30d223fc2caafceb1785193a38465d8ca0ea8bad",
     "generated_at":  "2026-12-13T15:07:46.1768350+08:00",
     "variant":  "int4-int8",
     "total_bytes":  42580233524,

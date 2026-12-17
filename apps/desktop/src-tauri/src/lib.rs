@@ -354,8 +354,12 @@ fn probe_disk() -> (u64, u64) {
 fn app_data_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     app.path()
         .data_dir()
-        .map(|d| d.join("LocAvatar"))
+        .map(|d| d.join(if is_nvidia_package(app) { "LocAvatar NVIDIA Beta" } else { "LocAvatar" }))
         .map_err(|e| e.to_string())
+}
+
+fn is_nvidia_package(app: &tauri::AppHandle) -> bool {
+    app.config().identifier == "app.locraft.locavatar.nvidia"
 }
 
 fn models_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
@@ -441,7 +445,14 @@ fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
     let data_dir = app_data_dir(&app).unwrap_or_else(|_| root.join(".locavatar"));
     let model_root = models_root(&app).unwrap_or_else(|_| data_dir.join("models"));
     let work_dir = data_dir.join("work");
-    let engine_path = if cfg!(target_os = "windows") {
+    let engine_path = if is_nvidia_package(&app) {
+        app.path()
+            .resource_dir()
+            .unwrap_or_else(|_| root.join(".locavatar"))
+            .join("resources")
+            .join("win-nvidia")
+            .join("vidu_generate.exe")
+    } else if cfg!(target_os = "windows") {
         let legacy = root.join("build").join("vidu_generate.exe");
         let native = root.join("build-win").join("bin");
         if native.join("vidu_generate.exe").is_file()
@@ -466,7 +477,9 @@ fn get_default_paths(app: tauri::AppHandle) -> DefaultPaths {
             .ok()
             .map(|d| d.join("resources").join("portrait.png"))
             .filter(|p| p.is_file());
-        if p1.is_file() {
+        if is_nvidia_package(&app) {
+            bundled.unwrap_or_else(|| PathBuf::from("resources/portrait.png"))
+        } else if p1.is_file() {
             p1
         } else if p2.is_file() {
             p2
@@ -970,8 +983,8 @@ async fn get_backend_logs(state: State<'_, SharedHost>) -> Result<Vec<String>, S
 }
 
 #[tauri::command]
-async fn start_backend(state: State<'_, SharedHost>, args: StartNativeArgs) -> Result<BackendState, String> {
-    let port = args.port.unwrap_or(8894);
+async fn start_backend(app: tauri::AppHandle, state: State<'_, SharedHost>, args: StartNativeArgs) -> Result<BackendState, String> {
+    let port = args.port.unwrap_or(if is_nvidia_package(&app) { 18894 } else { 8894 });
     let endpoint = format!("http://127.0.0.1:{}", port);
 
     {
