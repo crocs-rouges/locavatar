@@ -1,7 +1,7 @@
 use crate::asr::SenseVoiceAsr;
 use crate::llm::{compose_reply, test_llm_connection, DialogueConfig};
 use crate::local_dialogue;
-use crate::portrait::{available_sizes, fit_portrait, local_upscaler, parse_size_preset, DEFAULT_SIZE};
+use crate::portrait::{available_sizes, fit_portrait, UpscalerCheck, parse_size_preset, DEFAULT_SIZE};
 use crate::tts::{encode_wav_stereo_48k, MossTts, VoiceInfo, TTS_SAMPLE_RATE};
 use crate::vad::{SileroVad, VAD_CHUNK};
 use crate::worker::NativeWorker;
@@ -105,6 +105,7 @@ pub struct NativeEngineState {
     pub next_req_id: AtomicU64,
     pub logs: Mutex<Vec<String>>,
     video_lease: Arc<Mutex<Option<AppliedPortrait>>>,
+    upscaler: UpscalerCheck,
 }
 
 impl NativeEngineState {
@@ -132,6 +133,7 @@ impl NativeEngineState {
             next_req_id: AtomicU64::new(1),
             logs: Mutex::new(Vec::new()),
             video_lease: Arc::new(Mutex::new(None)),
+            upscaler: UpscalerCheck::default(),
         })
     }
 
@@ -142,6 +144,37 @@ impl NativeEngineState {
             g.remove(0);
         }
         g.push(s);
+    }
+
+    async fn spawn_video(&self, image: PathBuf, dims: (u32, u32), scale: u32) -> Result<NativeWorker, String> {
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || {
+            NativeWorker::spawn(&paths.engine_path, &paths.model_root, &image, &paths.work_dir,
+                dims.0, dims.1, scale, &[])
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    // Updates run under video_lease. The committed PNG, sizes and idle buffers
+    // are untouched until the candidate is ready. Only one CUDA process fits.
+    async fn recover_portrait(&self, restart_native: bool, error: String) -> Response {
+        let mut message = error;
+        if restart_native {
+            let previous = self.portrait_png.read().await.clone();
+            let dims = *self.avatar_dims.read().await;
+            let scale = parse_size_preset(&self.size.read().await).expect("applied preset").1;
+            match self.spawn_video(previous, dims, scale).await {
+                Ok(worker) => {
+                    *self.worker.lock().await = Some(worker);
+                    self.log(format!("Restored previous portrait after failed update: {message}")).await;
+                    *self.phase.write().await = "ready".into();
+                    return (StatusCode::INTERNAL_SERVER_ERROR, message).into_response();
+                }
+                Err(reason) => message.push_str(&format!("; could not restore previous worker: {reason}")),
+            }
+        }
+        *self.error.write().await = Some(message.clone());
+        *self.phase.write().await = "error".into();
+        (StatusCode::INTERNAL_SERVER_ERROR, message).into_response()
     }
 
     async fn can_reuse_portrait(&self, receipt: &AppliedPortrait) -> bool {
@@ -337,7 +370,7 @@ impl NativeEngineState {
             languages: vec!["zh".to_string(), "en".to_string()],
             busy: self.video_lease.try_lock().is_err(),
             configured_dialogue: false,
-            sizes: available_sizes(local_upscaler(&self.paths.model_root))
+            sizes: available_sizes(self.upscaler.available(&self.paths.model_root, false))
                 .into_iter().map(String::from).collect(),
             size,
             fit,
@@ -434,7 +467,9 @@ async fn handle_portrait(
     if !matches!(fit.as_str(), "pad" | "crop") {
         return (StatusCode::BAD_REQUEST, "Unknown portrait fit").into_response();
     }
-    if !available_sizes(local_upscaler(&st.paths.model_root)).contains(&size.as_str()) {
+    // Validate the optional small weight before stopping a good CUDA process.
+    let allow_upscale = size.ends_with("x2") && st.upscaler.available(&st.paths.model_root, true);
+    if !available_sizes(allow_upscale).contains(&size.as_str()) {
         return (StatusCode::BAD_REQUEST, "This size needs a supported local preset and installed upscaler").into_response();
     }
     let (_, scale) = parse_size_preset(&size).expect("configured portrait size");
@@ -469,23 +504,14 @@ async fn handle_portrait(
 
     *st.phase.write().await = "loading".to_string();
     *st.error.write().await = None;
-    *st.idle_loop.write().await = None;
-    *st.worker.lock().await = None;
+    // Dropping NativeWorker synchronously kills and waits for the old PID.
+    let restart_native = st.worker.lock().await.take().is_some();
     let worker = if receipt.native {
-        let path = st.paths.engine_path.clone();
-        let models = st.paths.model_root.clone();
-        let work = st.paths.work_dir.clone();
-        let image = out_png.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            NativeWorker::spawn(&path, &models, &image, &work, aw, ah, scale, &[])
-        }).await.map_err(|e| e.to_string()).and_then(|r| r);
-        match result {
+        match st.spawn_video(out_png.clone(), (aw, ah), scale).await {
             Ok(worker) => Some(worker),
             Err(e) => {
                 let _ = std::fs::remove_file(&out_png);
-                *st.phase.write().await = "error".to_string();
-                *st.error.write().await = Some(e.clone());
-                return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+                return st.recover_portrait(restart_native, e).await;
             }
         }
     } else { None };
@@ -493,16 +519,15 @@ async fn handle_portrait(
     if is_upload {
         let scratch = st.paths.work_dir.join(format!("applied_portrait-{revision}.tmp"));
         if let Err(e) = std::fs::write(&scratch, &src).and_then(|_| std::fs::rename(&scratch, &saved)) {
+            drop(worker);
             let _ = std::fs::remove_file(&scratch);
             let _ = std::fs::remove_file(&out_png);
-            let error = format!("Could not save portrait: {e}");
-            *st.phase.write().await = "error".to_string();
-            *st.error.write().await = Some(error.clone());
-            return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response();
+            return st.recover_portrait(restart_native, format!("Could not save portrait: {e}")).await;
         }
     }
     let (width, height) = worker.as_ref().map(|w| (w.width, w.height)).unwrap_or((ow, oh));
     let native = worker.is_some();
+    *st.idle_loop.write().await = None;
     *st.worker.lock().await = worker;
     *st.size.write().await = size.clone();
     *st.fit.write().await = fit.clone();
@@ -1435,6 +1460,100 @@ mod portrait_regressions {
             }
         }).await.unwrap();
         assert_eq!(post_image(addr, None, "288", "pad").await.status(), StatusCode::OK);
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn corrupt_upscale_is_rejected_without_disturbing_native_worker() {
+        let paths = paths("nano-corrupt");
+        let dir = paths.work_dir.clone();
+        let models = paths.model_root.join("upscale_models");
+        std::fs::create_dir_all(&models).unwrap();
+        let file = models.join("nanovsr_644k_x4.safetensors");
+        let manifest: crate::models::Manifest = serde_json::from_str(include_str!("../resources/model-manifest.json")).unwrap();
+        let size = manifest.component("upscale").unwrap().files[0].size;
+        std::fs::File::create(&file).unwrap().set_len(size).unwrap();
+        let state = NativeEngineState::new(paths);
+        *state.phase.write().await = "ready".to_string();
+        let revision = state.next_req_id.load(Ordering::Relaxed);
+        let status = state.status_snapshot().await;
+        let app = Router::new().route("/portrait", post(handle_portrait)).with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let res = post_image(addr, None, "288x2", "pad").await;
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert!(status.sizes.iter().all(|size| !size.ends_with("x2")));
+        assert_eq!(state.next_req_id.load(Ordering::Relaxed), revision);
+        assert_eq!(*state.phase.read().await, "ready");
+    }
+
+    // A subprocess with a real stdin/stdout handshake, but no CUDA or model load.
+    #[cfg(windows)]
+    fn test_engine(paths: &mut EnginePaths, width: u32, height: u32, fps: u32) {
+        paths.engine_path = paths.work_dir.join("fixture.cmd");
+        let ready = serde_json::json!({"event":"ready","width":width,"height":height,"fps":fps});
+        std::fs::write(&paths.engine_path, format!(
+            "@echo off\r\nif exist \"%~dp0fail-once\" (\r\n del \"%~dp0fail-once\"\r\n echo {{\"event\":\"error\",\"message\":\"fixture failure\"}}\r\n exit /b 1\r\n)\r\necho {ready}\r\nset /p request=\r\n"
+        )).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_rejects_missing_scale_or_invalid_handshake() {
+        let mut paths = paths("worker-ready");
+        let start = |p: &EnginePaths, scale| NativeWorker::spawn(
+            &p.engine_path, &p.model_root, &p.image_path, &p.work_dir, 288, 512, scale, &[]
+        );
+        test_engine(&mut paths, 288, 512, 24);
+        assert!(start(&paths, 1).is_ok());
+        assert!(start(&paths, 2).is_err(), "missing NanoVSR must not run 1x");
+        test_engine(&mut paths, 576, 1024, 24);
+        assert!(start(&paths, 1).is_err(), "mismatched output dimensions");
+        test_engine(&mut paths, 288, 512, 30);
+        assert!(start(&paths, 1).is_err(), "unsupported FPS");
+        std::fs::remove_dir_all(&paths.work_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn failure_restores_prior_worker_poster_and_idle() {
+        let mut paths = paths("rollback");
+        test_engine(&mut paths, 288, 512, 24);
+        let dir = paths.work_dir.clone();
+        let old = NativeWorker::spawn(
+            &paths.engine_path, &paths.model_root, &paths.image_path, &dir, 288, 512, 1, &[]
+        ).unwrap();
+        let st = NativeEngineState::new(paths);
+        *st.worker.lock().await = Some(old);
+        *st.idle_loop.write().await = Some(RenderedClip {
+            width: 288, height: 512, frames_rgb: vec![vec![99]], frames_pcm: vec![vec![0]]
+        });
+        let poster = st.portrait_png.read().await.clone();
+        std::fs::write(&poster, b"last good").unwrap();
+        *st.phase.write().await = "ready".into();
+        let app = Router::new().route("/portrait", post(handle_portrait)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(32, 56).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        // First fail the replacement handshake, then fail promotion of a valid image.
+        std::fs::write(dir.join("fail-once"), b"1").unwrap();
+        for i in 0..2 {
+            if i == 1 { std::fs::create_dir(dir.join("applied_portrait.bin")).unwrap(); }
+            let res = post_image(addr, Some(bytes.get_ref()), "288", "pad").await;
+            assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(*st.phase.read().await, "ready", "old worker restored on failure {i}");
+            assert_eq!(*st.portrait_png.read().await, poster);
+            assert_eq!(std::fs::read(&poster).unwrap(), b"last good");
+            assert!(st.worker.lock().await.as_mut().unwrap().is_alive());
+            assert_eq!(st.idle_loop.read().await.as_ref().unwrap().frames_rgb[0], [99]);
+        }
+        *st.worker.lock().await = None;
         task.abort();
         std::fs::remove_dir_all(&dir).unwrap();
     }

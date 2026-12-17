@@ -29,8 +29,39 @@ pub fn available_sizes(upscale: bool) -> Vec<&'static str> {
     sizes
 }
 
-pub fn local_upscaler(root: &Path) -> bool {
-    root.join("upscale_models").join("nanovsr_644k_x4.safetensors").is_file()
+/// Each engine has one immutable model root. Polling status must not re-read
+/// the weight each time; an explicit 2x apply always verifies before teardown.
+#[derive(Default)]
+pub struct UpscalerCheck(std::sync::Mutex<Option<(std::time::SystemTime, bool)>>);
+
+impl UpscalerCheck {
+    pub fn available(&self, root: &Path, recheck: bool) -> bool {
+        use sha2::{Digest, Sha256};
+        static ENTRY: std::sync::OnceLock<Option<crate::models::FileEntry>> = std::sync::OnceLock::new();
+        let Some(entry) = ENTRY.get_or_init(|| {
+            let manifest: crate::models::Manifest =
+                serde_json::from_str(include_str!("../resources/model-manifest.json")).ok()?;
+            manifest.component("upscale")?.files.iter()
+                .find(|file| file.path == "upscale_models/nanovsr_644k_x4.safetensors").cloned()
+        }) else { return false; };
+        let path = root.join(&entry.path);
+        let Ok(meta) = path.metadata() else { return false; };
+        if !meta.is_file() || meta.len() != entry.size {
+            return false;
+        }
+        let modified = meta.modified().ok();
+        let mut cache = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !recheck {
+            if let (Some(stamp), Some((previous, available))) = (modified, *cache) {
+                if stamp == previous { return available; }
+            }
+        }
+        let verified = std::fs::read(&path).is_ok_and(|data| {
+            format!("{:x}", Sha256::digest(data)).eq_ignore_ascii_case(&entry.sha256)
+        });
+        *cache = modified.map(|stamp| (stamp, verified));
+        verified
+    }
 }
 
 fn align_down(v: f64) -> u32 {

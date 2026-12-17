@@ -70,7 +70,10 @@ impl NativeWorker {
             .arg(work_dir);
 
         let nanovsr = model_root.join("upscale_models").join("nanovsr_644k_x4.safetensors");
-        if scale > 1 && nanovsr.exists() {
+        if scale > 1 {
+            if !nanovsr.is_file() {
+                return Err("Requested NanoVSR weight is missing".into());
+            }
             cmd.arg("--nanovsr")
                 .arg(nanovsr)
                 .arg("--upscale")
@@ -125,7 +128,13 @@ impl NativeWorker {
                 }
                 if let Ok(ev) = serde_json::from_str::<WorkerEvent>(line.trim()) {
                     if ev.event == "ready" {
-                        return Ok((stdin, reader, ev));
+                        if (ev.width, ev.height, ev.fps) != (Some(avatar_w * scale), Some(avatar_h * scale), Some(24)) {
+                            return Err(format!(
+                                "Unexpected worker output: {:?}x{:?} at {:?} fps, expected {}x{} at 24 fps",
+                                ev.width, ev.height, ev.fps, avatar_w * scale, avatar_h * scale
+                            ));
+                        }
+                        return Ok((stdin, reader));
                     }
                     if ev.event == "error" {
                         return Err(ev.message.unwrap_or_else(|| "Worker startup error".to_string()));
@@ -133,7 +142,7 @@ impl NativeWorker {
                 }
             }
         })();
-        let (stdin, reader, ev) = match ready {
+        let (stdin, reader) = match ready {
             Ok(value) => value,
             Err(error) => {
                 let _ = child.kill();
@@ -146,9 +155,9 @@ impl NativeWorker {
             stdin: Arc::new(Mutex::new(stdin)),
             stdout: reader,
             diagnostics,
-            fps: ev.fps.unwrap_or(24),
-            width: ev.width.unwrap_or(avatar_w * scale),
-            height: ev.height.unwrap_or(avatar_h * scale),
+            fps: 24,
+            width: avatar_w * scale,
+            height: avatar_h * scale,
         })
     }
 
