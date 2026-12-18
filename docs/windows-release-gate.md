@@ -33,7 +33,8 @@ the newly built NSIS payload; it does not install the application.
 3. Build actual desktop and NSIS using locked Cargo dependencies in a new target.
 4. Produce separate CUDA runtime ZIP with whole-file and per-runtime-file SHA256.
 5. Extract the actual NSIS; require all three native binary hashes to match this
-   build and the desktop executable to match the desktop build.
+   build. Desktop bytes must match after only the documented unique Tauri
+   NSIS bundle marker substitution (UNK to NSS); both actual hashes are recorded.
 6. Install runtime only into extracted scratch payload. Smoke its engine using
    ONLY packaged DLLs and Windows on PATH. Native 288x512/24fps idle and speech
    must produce distinct real frames and valid PCM. When NanoVSR weights exist,
@@ -69,3 +70,21 @@ Models are not duplicated or downloaded.
 
 Do not merge experimental temporal caching, fixed-background or TTS branches
 merely because the packaging gate passes.
+
+## Fail-closed evidence and concurrency
+
+The gate verifies the named real-MOSS test executed exactly once and emitted
+nonzero PCM for all four voice cases. Required NanoVSR is checked again just
+before inference. Native/NanoVSR receipts must match their exact output size,
+24 fps, 24 unique-capable frames, silent idle and audible speech.
+
+A per-checkout build-win/.windows-release-gate.lock excludes concurrent gates.
+If the process is forcibly terminated, inspect owner.json and confirm the PID
+and child build processes have stopped before removing a stale lock. Do not
+run other manual packaging commands against the same checkout during a gate.
+App/engine process guards are point-in-time checks, not an exclusive GPU lock.
+
+The distributed setup copy is extracted, its runtime resource allowlist is
+checked, and all distributed helper scripts receive SHA256 receipts. Tauri
+2.11 writes __TAURI_BUNDLE_TYPE_VAR_NSS during NSIS bundling and restores the
+Cargo binary to UNK afterwards. No other binary differences are allowed.

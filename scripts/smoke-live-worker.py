@@ -94,7 +94,7 @@ def read_turn(stream, width, height, expected, quiet, capture):
             elapsed = stages.get(key, {}).get("first_pass_seconds", 0)
             if not math.isfinite(elapsed) or elapsed <= 0:
                 raise ValueError("missing real inference timing: " + key)
-        return dict(turn=name, frames=received, unique_frames=len(unique),
+        return dict(turn=name, frames=received, unique_frames=len(unique), audible_pcm=audible,
                     chunks=chunks, first_chunk_s=round(first, 3),
                     total_s=round(time.monotonic() - start, 3),
                     rgb_sha256=video.hexdigest(), pcm_sha256=audio.hexdigest(),

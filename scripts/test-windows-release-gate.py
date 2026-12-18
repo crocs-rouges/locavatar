@@ -64,10 +64,65 @@ class ReleaseGateTests(unittest.TestCase):
             f.write_text("PASS: idle and speech in one native worker\n")
             with self.assertRaises(ValueError): gate.smoke_receipt(f)
             rows=[{"event":"ready","width":288,"height":512,"fps":24},
-                  {"turn":"idle","frames":24,"unique_frames":24},
-                  {"turn":"speech","frames":24,"unique_frames":24}]
+                  {"turn":"idle","frames":24,"unique_frames":24,"audible_pcm":False},
+                  {"turn":"speech","frames":24,"unique_frames":24,"audible_pcm":True}]
             f.write_text("\n".join(json.dumps(x) for x in rows)+"\nPASS: idle and speech in one native worker\n")
             self.assertEqual(gate.smoke_receipt(f)["ready"]["width"],288)
+
+
+    def test_moss_receipt_rejects_zero_filtered_or_skipped_tests(self):
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/"moss.log"
+            f.write_text("running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored;")
+            with self.assertRaises(ValueError): gate.moss_receipt(f)
+            name="server::portrait_regressions::native_selected_moss_voice_matches_pcm_even_with_different_engine_default"
+            log="test "+name+" ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n"
+            f.write_text(log)
+            with self.assertRaises(ValueError): gate.moss_receipt(f)
+            log+='mode=voice, session requested=Some(Some("Yuewen")), synthesized=Some("Yuewen")\n'
+            log+="\n".join("nonzero PCM=101" for _ in range(4))
+            f.write_text(log)
+            self.assertEqual(gate.moss_receipt(f)["executed"],1)
+
+    def test_required_nanovsr_cannot_disappear_after_preflight(self):
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/"nano.safetensors";f.write_bytes(b"weights")
+            self.assertTrue(gate.should_test_nanovsr(f,True))
+            f.unlink()
+            self.assertFalse(gate.should_test_nanovsr(f,False))
+            with self.assertRaises(ValueError):gate.should_test_nanovsr(f,True)
+
+    def test_checkout_lock_excludes_second_gate(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock=gate.acquire_lock(Path(d))
+            with self.assertRaises(ValueError):gate.acquire_lock(Path(d))
+            gate.release_lock(lock)
+            gate.release_lock(gate.acquire_lock(Path(d)))
+
+    def test_wrong_render_size_and_silent_speech_fail_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            f=Path(d)/"smoke.log"
+            rows=[{"event":"ready","width":288,"height":512,"fps":24},
+                  {"turn":"idle","frames":24,"unique_frames":24,"audible_pcm":False},
+                  {"turn":"speech","frames":24,"unique_frames":24,"audible_pcm":True}]
+            def write():f.write_text("\n".join(json.dumps(x) for x in rows)+"\nPASS: idle and speech in one native worker\n")
+            write()
+            with self.assertRaises(ValueError):gate.smoke_receipt(f,(576,1024))
+            rows[2]["audible_pcm"]=False;write()
+            with self.assertRaises(ValueError):gate.smoke_receipt(f)
+
+    def test_nsis_only_allows_exact_single_tauri_bundle_marker_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            a,b=Path(d)/"built.exe",Path(d)/"payload.exe"
+            raw=b"MZ-prefix__TAURI_BUNDLE_TYPE_VAR_UNK-suffix"
+            a.write_bytes(raw);b.write_bytes(raw.replace(b"_UNK",b"_NSS"))
+            self.assertEqual(gate.verify_desktop(a,b)["normalization"],"tauri-nsis-bundle-marker")
+            b.write_bytes(b.read_bytes()+b"extra")
+            with self.assertRaises(ValueError):gate.verify_desktop(a,b)
+            b.write_bytes(raw.replace(b"_UNK",b"_MSI"))
+            with self.assertRaises(ValueError):gate.verify_desktop(a,b)
+            a.write_bytes(raw+raw);b.write_bytes((raw+raw).replace(b"_UNK",b"_NSS"))
+            with self.assertRaises(ValueError):gate.verify_desktop(a,b)
 
 if __name__ == "__main__":
     unittest.main()

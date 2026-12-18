@@ -7,6 +7,7 @@ import datetime
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -42,6 +43,20 @@ def verify_sidecars(native, packaged):
         records[name] = sha256(b)
     return records
 
+
+def verify_desktop(built,packaged):
+    # Tauri 2.11 patches this unique marker for NSIS, then restores the Cargo
+    # binary after bundling. Only that precise 3-byte change is permitted.
+    a,b=Path(built).read_bytes(),Path(packaged).read_bytes()
+    unknown=b"__TAURI_BUNDLE_TYPE_VAR_UNK"
+    nsis=b"__TAURI_BUNDLE_TYPE_VAR_NSS"
+    mode="none"
+    if a!=b:
+        if a.count(unknown)!=1 or b.count(nsis)!=1 or a.replace(unknown,nsis,1)!=b:
+            raise ValueError("Extracted desktop executable differs beyond Tauri NSIS marker")
+        mode="tauri-nsis-bundle-marker"
+    return {"build_sha256":sha256(built),"payload_sha256":sha256(packaged),"normalization":mode}
+
 def run(command, cwd, env, log, timeout=3600):
     """Capture evidence without PowerShell interpreting stderr as an exception."""
     print("RUN", Path(log).name, flush=True)
@@ -53,7 +68,37 @@ def run(command, cwd, env, log, timeout=3600):
     if result.returncode:
         raise RuntimeError(f"{Path(log).name}: exit {result.returncode}; see {log}")
 
-def smoke_receipt(log):
+def acquire_lock(root):
+    lock=Path(root)/"build-win/.windows-release-gate.lock"
+    lock.parent.mkdir(parents=True,exist_ok=True)
+    try: lock.mkdir()
+    except FileExistsError:
+        raise ValueError("Another gate owns this checkout (or a stale lock needs manual investigation): "+str(lock))
+    (lock/"owner.json").write_text(json.dumps({"pid":os.getpid()}))
+    return lock
+
+def release_lock(lock):
+    (lock/"owner.json").unlink()
+    lock.rmdir()
+
+def should_test_nanovsr(path,required):
+    exists=Path(path).is_file()
+    if required and not exists:
+        raise ValueError("Required NanoVSR disappeared before smoke")
+    return exists
+
+def moss_receipt(log):
+    text=Path(log).read_text(encoding="utf-8",errors="replace")
+    name="server::portrait_regressions::native_selected_moss_voice_matches_pcm_even_with_different_engine_default"
+    pcm=[int(v) for v in re.findall(r"nonzero PCM=(\d+)",text)]
+    if ("test "+name+" ... ok" not in text
+        or not re.search(r"test result: ok\. 1 passed; 0 failed; 0 ignored;",text)
+        or len(pcm)!=4 or min(pcm)<=100
+        or 'mode=voice, session requested=Some(Some("Yuewen")), synthesized=Some("Yuewen")' not in text):
+        raise ValueError("MOSS test did not actually execute selected-voice inference")
+    return {"test":name,"executed":1,"nonzero_pcm_samples":pcm}
+
+def smoke_receipt(log,expected_size=(288,512)):
     text = Path(log).read_text(encoding="utf-8", errors="replace")
     rows = []
     for line in text.splitlines():
@@ -61,9 +106,11 @@ def smoke_receipt(log):
         except ValueError: pass
     ready = next((r for r in rows if isinstance(r,dict) and r.get("event")=="ready"),None)
     turns = [r for r in rows if isinstance(r,dict) and r.get("turn") in ("idle","speech")]
-    if (not ready or ready.get("fps") != 24 or len(turns) != 2
+    if (not ready or ready.get("fps") != 24
+        or (ready.get("width"),ready.get("height")) != tuple(expected_size) or len(turns) != 2
         or {r["turn"] for r in turns} != {"idle","speech"}
-        or any(r.get("frames",0) <= 0 or r.get("unique_frames",0) < 2 for r in turns)
+        or any(r.get("frames",0) != 24 or r.get("unique_frames",0) < 2
+               or r.get("audible_pcm") is not (r["turn"]=="speech") for r in turns)
         or "PASS: idle and speech in one native worker" not in text):
         raise ValueError("Incomplete real worker smoke evidence: "+str(log))
     return {"ready":ready,"turns":turns}
@@ -87,7 +134,7 @@ def main():
     if os.name != "nt": p.error("Run on the Windows build host")
     root=Path(__file__).resolve().parents[1]
     validate_output(root,a.output)
-    if git(root,"status","--porcelain"):
+    if git(root,"status","--porcelain=v1","--untracked-files=all"):
         p.error("Commit or isolate all changes first; gate requires a clean source revision")
     if subprocess.run(["git","-C",str(root),"check-ignore","--quiet",str(a.output)]).returncode:
         p.error("Output must be git-ignored")
@@ -107,7 +154,9 @@ def main():
     manifest=out/"release-manifest.json"
     def save():manifest.write_text(json.dumps(evidence,indent=2,ensure_ascii=False),encoding="utf-8")
     save()
+    lock=None
     try:
+        lock=acquire_lock(root)
         # Import only toolchain environment, retaining the user environment outside this process.
         setup=out/"vs-env.cmd"
         setup.write_text('@echo off\ncall "'+str(a.vsdevcmd)+'" -arch=x64 -host_arch=x64 >nul\nif errorlevel 1 exit /b 1\nset\n',encoding="ascii")
@@ -149,6 +198,7 @@ def main():
         run(base,root,env,out/"06-rust-tests.log")
         run(base+["native_selected_moss_voice_matches_pcm_even_with_different_engine_default","--","--ignored","--nocapture"],
             root,env,out/"07-real-moss-voice.log")
+        evidence["selected_voice_smoke"]=moss_receipt(out/"07-real-moss-voice.log")
         run(ps_command(root/"scripts/test-windows-nvidia-runtime.ps1"),root,env,out/"08-runtime-tests.log")
         run(ps_command(root/"scripts/build-windows-nvidia-installer.ps1",
                        "-EngineDirectory",native/"bin","-CargoTargetDirectory",out/"cargo"),
@@ -161,13 +211,27 @@ def main():
                        "-OutputDirectory",artifacts),root,env,out/"10-runtime-zip.log")
         archive=artifacts/"LocAvatar-NVIDIA-Runtime-cu124.zip"
         payload=out/"payload"
-        run([a.sevenzip,"x",setup,"-o"+str(payload),"-y"],root,env,out/"11-extract.log")
+        run([a.sevenzip,"x",artifacts/setup.name,"-o"+str(payload),"-y"],root,env,out/"11-extract.log")
         evidence["sidecar_sha256"]=verify_sidecars(native/"bin",payload/"resources/win-nvidia")
-        if sha256(payload/"locavatar-desktop.exe")!=sha256(out/"cargo/release/locavatar-desktop.exe"):
-            raise ValueError("Extracted desktop executable does not match this build")
+        evidence["desktop_payload"]=verify_desktop(out/"cargo/release/locavatar-desktop.exe",payload/"locavatar-desktop.exe")
         run(ps_command(root/"scripts/Install-LocAvatar-NVIDIA-Runtime.ps1",
                        "-InstallDirectory",payload,"-Archive",archive,"-ArchiveSha256",sha256(archive)),
             root,env,out/"12-runtime-install.log")
+        expected=set(SIDECARS)|{"LICENSE","NOTICE","THIRD_PARTY_NOTICES.md","Verify-LocAvatar-Models.ps1"}
+        # Runtime installer adds its allowlisted files after NSIS extraction.
+        receipt=json.loads((payload/"resources/win-nvidia/.locavatar-runtime-files.json").read_text(encoding="utf-8-sig"))
+        expected.update(f["name"] for f in receipt)
+        expected.add(".locavatar-runtime-files.json")
+        actual={f.name for f in (payload/"resources/win-nvidia").iterdir()}
+        if actual!=expected:raise ValueError("Unexpected or missing extracted payload resources")
+        for name in ("model-manifest.json","portrait.png"):
+            if sha256(payload/"resources"/name)!=sha256(desktop/"src-tauri/resources"/name):
+                raise ValueError("Packaged model manifest/portrait mismatch: "+name)
+        def idle_gpu_guard(label):
+            run(["powershell.exe","-NoProfile","-Command",
+                 "if(Get-Process locavatar-desktop,vidu_generate -ErrorAction SilentlyContinue){exit 3}"],
+                root,env,out/label,30)
+        idle_gpu_guard("12a-process-guard.log")
         clean=env.copy()
         clean["PATH"]=str(payload/"resources/win-nvidia")+";"+os.environ["SystemRoot"]+r"\System32;"+os.environ["SystemRoot"]
         for key in list(clean):
@@ -178,16 +242,17 @@ def main():
                "--duration","1","--timeout","600"]
         run(smoke+["--capture",out/"capture-native"],root,clean,out/"13-packaged-native.log",660)
         evidence["native_smoke"]=smoke_receipt(out/"13-packaged-native.log")
-        if nano.is_file():
+        if should_test_nanovsr(nano,a.require_nanovsr):
+            idle_gpu_guard("13a-process-guard.log")
             run(smoke+["--nanovsr",nano],root,clean,out/"14-packaged-nanovsr.log",660)
-            evidence["nanovsr_smoke"]=smoke_receipt(out/"14-packaged-nanovsr.log")
+            evidence["nanovsr_smoke"]=smoke_receipt(out/"14-packaged-nanovsr.log",(576,1024))
         else:evidence["nanovsr_smoke"]="not tested: optional local weights absent"
-        evidence["artifacts"]=[{"file":str(x.relative_to(out)),"bytes":x.stat().st_size,"sha256":sha256(x)}
-                               for x in (artifacts/setup.name,archive,payload/"locavatar-desktop.exe")]
         for name in ("Install-LocAvatar-NVIDIA.ps1","Install-LocAvatar-NVIDIA-Runtime.ps1",
                      "Remove-LocAvatar-NVIDIA-Runtime.ps1","Verify-LocAvatar-Models.ps1"):
             shutil.copy2(root/"scripts"/name,artifacts/name)
-        if git(root,"rev-parse","HEAD")!=evidence["source_commit"] or git(root,"status","--porcelain"):
+        evidence["artifacts"]=[{"file":str(x.relative_to(out)),"bytes":x.stat().st_size,"sha256":sha256(x)}
+                               for x in [*sorted(artifacts.iterdir()),payload/"locavatar-desktop.exe"] if x.is_file()]
+        if git(root,"rev-parse","HEAD")!=evidence["source_commit"] or git(root,"status","--porcelain=v1","--untracked-files=all"):
             raise ValueError("Source revision changed during release gate")
         evidence["status"]="passed"
         evidence["finished_utc"]=datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -198,6 +263,8 @@ def main():
         evidence["status"]="failed";evidence["error"]=str(exc);save()
         print("FAIL:",exc,file=sys.stderr)
         return 1
+    finally:
+        if lock is not None:release_lock(lock)
 
 if __name__=="__main__":
     sys.exit(main())
