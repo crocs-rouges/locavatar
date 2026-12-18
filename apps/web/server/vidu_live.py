@@ -11,6 +11,7 @@ import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 import uuid
@@ -31,6 +32,8 @@ from yarl import URL
 import vidu_live_asr as asr_engine
 import vidu_live_portrait as portraits
 import vidu_live_tts as tts
+import wearact_live
+import loxi_live
 from vidu_live_llm import DialogueConfig, DialogueError
 
 FPS = 24
@@ -152,10 +155,26 @@ def comparable(text):
 
 
 def blend(outgoing, incoming, weight):
-    """Mix two RGB frames; weight is the share of the incoming frame."""
+    """Mix two RGB frames using smooth cosine easing; weight is the share of the incoming frame."""
+    w = 0.5 * (1.0 - math.cos(math.pi * max(0.0, min(1.0, weight))))
     start = np.frombuffer(outgoing, np.uint8).astype(np.float32)
     end = np.frombuffer(incoming, np.uint8).astype(np.float32)
-    return (start + (end - start) * weight + 0.5).astype(np.uint8).tobytes()
+    return (start + (end - start) * w + 0.5).astype(np.uint8).tobytes()
+
+
+def pingpong_loop(clip):
+    """Turn a single quiet clip into a mathematically seamless forward+reverse idle loop.
+
+    For RefA2V engines (like SenseNova-Realita H3) where distinct random seeds can shift
+    head pose/framing/lighting slightly, stitching multiple seeds with a short crossfade
+    causes a visible ~3-5s repaint/flash. Playing one calm clip forward then backward
+    keeps every adjacent frame pair strictly 1 natural video frame apart (0 seam jump).
+    """
+    if len(clip) <= 2:
+        return [(rgb, SILENT) for rgb, _ in clip]
+    forward = [(rgb, SILENT) for rgb, _ in clip]
+    reverse = [(rgb, SILENT) for rgb, _ in clip[-2:0:-1]]
+    return forward + reverse
 
 
 def crossfade_loop(clips):
@@ -232,7 +251,10 @@ def detect_gpu_profile(engine_path):
         flags = ["--cache-backbone-mxfp8", "--cache-refiner-mxfp8", "--sage-attention", "all"]
         default_size = portraits.DEFAULT_SIZE
     elif major >= 8 and vram_gib >= 20.0:
-        flags = ["--cache-backbone-bf16", "--sage-attention", "all"]
+        # On 24 GiB GPUs (RTX 4090 / 3090), omit --cache-backbone-bf16 (~14 GiB) in --live-worker:
+        # packed INT4 Backbone + packed INT8 Refiner (~15 GiB total) stays hot in HBM without PCIe
+        # Unified Memory thrashing, ~2x faster (288x2 ~24.5 fps, 384x2 ~15.6 fps).
+        flags = ["--sage-attention", "all"]
         default_size = "288x2"
     elif major > 0 and major < 8:
         flags = ["--fast-math"]
@@ -274,16 +296,40 @@ class NativeWorker:
         if owner is not None and self.owner is owner and self.process is not None and self.process.returncode is None:
             self.process.stdin.write((json.dumps({"cancel": self.request_id}) + "\n").encode())
 
-    async def start(self, portrait, width, height, scale):
+    async def start(self, portrait, width, height, scale, engine_type=None):
         config = self.config
-        weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
-        upscale = ["--nanovsr", str(weights), "--upscale", str(scale)] if scale > 1 else []
-        engine_flags = getattr(config, "engine_flags", ["--cache-backbone-bf16", "--sage-attention", "all"])
-        command = [str(config.engine), "--live-worker", "--model-root", str(config.models), "--image", str(portrait),
-                   "--avatar-size", str(width), str(height), *upscale, "--output", str(config.work),
-                   *engine_flags, "--prompt",
-                   "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
-                   "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
+        engine_type = engine_type or getattr(config, "engine_type", "h3")
+        if engine_type == "h3":
+            h3_worker = Path(__file__).resolve().parents[3] / "engines/nvidia/h3/scripts/h3_live_worker.py"
+            h3_models = getattr(config, "h3_models", None) or config.models
+            h3_bin = getattr(config, "h3_engine", None) or config.engine
+            command = [
+                sys.executable, str(h3_worker), "--live-worker",
+                "--daemon-bin", str(h3_bin),
+                "--model-root", str(h3_models),
+                "--image", str(portrait),
+                "--avatar-size", str(width), str(height),
+                "--upscale", str(scale),
+                "--output", str(config.work),
+                "--h3-variant", getattr(config, "h3_variant", "nvfp4-base"),
+                "--h3-attention", getattr(config, "h3_attention", "sage-int8"),
+            ]
+            if getattr(config, "h3_lora", None):
+                command += ["--h3-lora", str(config.h3_lora)]
+            command += ["--prompt",
+                        "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
+                        "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
+        else:
+            s3_bin = getattr(config, "s3_engine", None) or config.engine
+            weights = config.models / "upscale_models/nanovsr_644k_x4.safetensors"
+            upscale = ["--nanovsr", str(weights), "--upscale", str(scale)] if scale > 1 else []
+            cache_args = ["--weight-cache", str(config.weight_cache)] if getattr(config, "weight_cache", None) else []
+            engine_flags = getattr(config, "engine_flags", ["--cache-backbone-bf16", "--sage-attention", "all"])
+            command = [str(s3_bin), "--live-worker", "--model-root", str(config.models), "--image", str(portrait),
+                       "--avatar-size", str(width), str(height), *upscale, "--output", str(config.work),
+                       *cache_args, *engine_flags, "--prompt",
+                       "Locked tripod portrait. Keep the face centered at a constant size and the background still. "
+                       "Relaxed posture, with very small head movements, natural blinks and subtle breathing."]
         with (config.work / "native.log").open("ab", buffering=0) as log:
             self.process = await asyncio.create_subprocess_exec(
                 *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=log,
@@ -292,7 +338,7 @@ class NativeWorker:
         ready = await asyncio.wait_for(self.message(), 360)
         if (ready.get("event"), ready.get("fps")) != ("ready", FPS) or \
                 (ready.get("width"), ready.get("height")) != (width * scale, height * scale):
-            raise RuntimeError("Unexpected Vidu worker configuration")
+            raise RuntimeError(f"Unexpected {engine_type} worker configuration")
         GEOMETRY.width, GEOMETRY.height = ready["width"], ready["height"]
 
     async def message(self):
@@ -903,6 +949,7 @@ class Service:
         self.staged_clones = {}
         self.size_key = getattr(config, "size", None) or portraits.DEFAULT_SIZE
         self.fit = "pad"
+        self.engine_type = getattr(config, "engine_type", "h3")
         self.avatar_size = (0, 0)
         self.reconfiguring = asyncio.Lock()
         self.warmup_task = None
@@ -912,6 +959,25 @@ class Service:
         self.default_dialogue = self.load_dialogue()
         if self.default_dialogue:
             LOG.info("Dialogue endpoint from %s: %s", config.env, self.default_dialogue.url)
+
+    def h3_available(self):
+        h3_bin = getattr(self.config, "h3_engine", None)
+        h3_models = getattr(self.config, "h3_models", None)
+        return bool(h3_bin and h3_bin.is_file() and h3_models and h3_models.is_dir())
+
+    def s3_available(self):
+        s3_bin = getattr(self.config, "s3_engine", None)
+        return bool(s3_bin and s3_bin.is_file() and (self.config.models / "diffusion_models").is_dir())
+
+    def video_engine_catalog(self):
+        items = []
+        if self.h3_available():
+            items.append({"key": "h3", "name": "SenseNova-Realita (H3)"})
+        if self.s3_available():
+            items.append({"key": "vidu-s3", "name": "Vidu S3"})
+        if not items:
+            items.append({"key": self.engine_type, "name": self.engine_type})
+        return items
 
     def voice_catalog(self):
         return self.tts.voices() if self.tts else []
@@ -982,15 +1048,24 @@ class Service:
         try:
             self.avatar_size = await asyncio.to_thread(self.fit_portrait)
             scale = portraits.SIZES[self.size_key]["scale"]
-            await self.worker.start(self.portrait, *self.avatar_size, scale)
+            await self.worker.start(self.portrait, *self.avatar_size, scale, engine_type=self.engine_type)
             self.vad = await asyncio.to_thread(self.load_vad)
             self.phase = "generating_idle"
-            clips = []
-            for seed in IDLE_SEEDS:
-                clips.append([])
-                measured = await self.worker.generate(duration=IDLE_SECONDS, seed=seed, receive=clips[-1].extend)
-                LOG.info("Generated silent motion %s in %.3fs", seed, measured["seconds"])
-            self.idle = crossfade_loop(clips)
+            if self.engine_type == "h3":
+                # Single calm 5s silent clip wrapped via seamless ping-pong (~10s cycle):
+                # eliminates the ~3-5s multi-seed RefA2V repaint/flash AND speeds up startup ~2x.
+                idle_clip = []
+                measured = await self.worker.generate(duration=5, seed=IDLE_SEEDS[0], receive=idle_clip.extend)
+                LOG.info("Generated H3 seamless ping-pong idle (%d frames -> %d loop) in %.3fs",
+                         len(idle_clip), max(len(idle_clip), 2 * len(idle_clip) - 2), measured["seconds"])
+                self.idle = pingpong_loop(idle_clip)
+            else:
+                clips = []
+                for seed in IDLE_SEEDS:
+                    clips.append([])
+                    measured = await self.worker.generate(duration=IDLE_SECONDS, seed=seed, receive=clips[-1].extend)
+                    LOG.info("Generated silent motion %s in %.3fs", seed, measured["seconds"])
+                self.idle = crossfade_loop(clips)
             if self.tts is None:
                 self.tts = await asyncio.to_thread(tts.MossTts, self.config.moss)
                 await asyncio.to_thread(self.load_custom_voices)
@@ -1077,25 +1152,30 @@ class Service:
         except Exception:
             LOG.exception("Background quick-reply pre-generation failed")
 
-    async def reconfigure(self, data, size_key, fit):
-        """Swap the portrait or the avatar size and warm up again.
+    async def reconfigure(self, data, size_key, fit, engine_type=None):
+        """Swap the portrait, avatar size, or video generation engine and warm up again.
 
         Everything prerendered — the idle loop, the introductions, the quick replies and the
-        acknowledgements — is frames at the old geometry, so all of it is dropped before the
+        acknowledgements — is frames at the old geometry/engine, so all of it is dropped before the
         worker restarts. An active conversation is closed first: its tracks are already
         publishing the old size.
         """
         async with self.reconfiguring:
             if self.session is not None:
                 await self.session.close()
+            self.pregen_stopping = True
+            self.worker.cancel(self.pregen_owner)
             for task in (self.warmup_task, self.pregen_task):
                 if task is not None:
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
             self.warmup_task = self.pregen_task = None
+            self.pregen_stopping = False
             await self.worker.close()
             self.size_key, self.fit = size_key, fit
+            if engine_type is not None:
+                self.engine_type = engine_type
             if data is not None:
                 await asyncio.to_thread(self.portrait_source.write_bytes, data)
             self.idle = []
@@ -1105,6 +1185,20 @@ class Service:
             self.phase, self.error = "loading", None
             self.worker = NativeWorker(self.config)
             self.warmup_task = asyncio.create_task(self.warmup())
+
+    async def set_engine(self, request):
+        """Switch the active avatar video generation engine between H3 (SenseNova-Realita) and Vidu S3."""
+        self.check_origin(request)
+        payload = await request.json()
+        target = str(payload.get("engine", "")).strip()
+        available = {item["key"] for item in self.video_engine_catalog()}
+        if target not in available:
+            raise web.HTTPBadRequest(text=f"Unsupported or unavailable video engine: {target}")
+        if target == self.engine_type and self.phase != "error":
+            return web.json_response({"video_engine": self.engine_type, "phase": self.phase})
+        LOG.info("Switching avatar video engine: %s -> %s", self.engine_type, target)
+        await self.reconfigure(None, self.size_key, self.fit, engine_type=target)
+        return web.json_response({"video_engine": self.engine_type, "phase": self.phase})
 
     async def set_portrait(self, request):
         """Accept a portrait upload and/or a size change, then rebuild the worker."""
@@ -1275,6 +1369,7 @@ class Service:
                                   "avatar_width": self.avatar_size[0], "avatar_height": self.avatar_size[1],
                                   "output_width": GEOMETRY.width, "output_height": GEOMETRY.height,
                                   "voices": self.voice_catalog(), "voice": self.voice,
+                                  "video_engines": self.video_engine_catalog(), "video_engine": self.engine_type,
                                   "server_clock_ms": time.monotonic() * 1000}, headers={"Cache-Control": "no-store"})
 
     def check_origin(self, request):
@@ -1460,18 +1555,59 @@ def main():
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), required=True)
     for argument in ("moss", "asr", "vad"):
         parser.add_argument(f"--{argument}", type=lambda value: Path(value).resolve(), default=None)
+    parser.add_argument("--engine-type", choices=("vidu-s3", "h3"), default="h3",
+                        help="Initial avatar video engine backend: h3 (SenseNova-Realita-V1.0, default) or vidu-s3")
+    parser.add_argument("--s3-engine", type=lambda value: Path(value).resolve(), default=None,
+                        help="Path to vidu_generate binary (auto-detected beside --engine if omitted)")
+    parser.add_argument("--h3-engine", type=lambda value: Path(value).resolve(), default=None,
+                        help="Path to h3_stream_daemon binary (auto-detected beside --engine if omitted)")
+    _repo_root = Path(__file__).resolve().parents[3]
+    _default_h3_models = next(
+        (
+            p for p in (
+                _repo_root / "models" / "h3-realtime",
+                _repo_root / "models" / "SenseNova-Realita-V1.0-Comfyui",
+                _repo_root.parent / "models" / "h3-realtime",
+                _repo_root.parent / "models" / "SenseNova-Realita-V1.0-Comfyui",
+            )
+            if p.is_dir()
+        ),
+        _repo_root / "models" / "h3-realtime",
+    )
+    parser.add_argument("--h3-models", type=lambda value: Path(value).resolve(),
+                        default=_default_h3_models,
+                        help="H3 Realtime (SenseNova-Realita-V1.0) model root when --engine-type h3")
+    parser.add_argument("--h3-variant", default="nvfp4-base",
+                        help="H3 DiT variant (nvfp4-base [default: 4-step Renoise + FAST8], nvfp4-dwd [2-step], int8)")
+    parser.add_argument("--h3-lora", default=None,
+                        help="Optional H3 LoRA preset or filename under loras/ when --engine-type h3")
+    parser.add_argument("--h3-attention", default="sage-int8", choices=("sage-int8", "flash-bf16"),
+                        help="H3 attention backend (default: sage-int8)")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8894)
     parser.add_argument("--allowed-origin", action="append", default=[], help="Allow an external page origin served through a reverse proxy. Repeat for additional origins.")
     parser.add_argument("--language", nargs="+", choices=LANGUAGES, default=["zh", "en"])
     parser.add_argument("--size", choices=list(portraits.SIZES), default=None,
                         help="Initial avatar size preset (defaults to 480x2 on >=28 GiB Blackwell, 288x2 otherwise)")
+    parser.add_argument("--weight-cache", type=lambda value: Path(value).resolve(), default=None,
+                        help="Directory on fast local storage for preprocessed Backbone/Refiner safetensors cache")
     parser.add_argument("--allowed-llm-origin", action="append", type=lambda value: URL(value).origin(), default=[],
                         help="Allow a trusted private HTTP(S) origin for Chat Completions")
     parser.add_argument("--dist", type=Path, default=Path(__file__).resolve().parents[1] / "dist")
     parser.add_argument("--env", type=Path, default=Path(__file__).resolve().parents[3] / ".env",
                         help="Optional file holding LOCAVATAR_LLM_* settings. See .env.example.")
     config = parser.parse_args()
+    # Auto-discover sibling vidu_generate and h3_stream_daemon binaries so both engines can be switched live.
+    if config.s3_engine is None:
+        cand_s3 = config.engine if config.engine.name == "vidu_generate" else config.engine.with_name("vidu_generate")
+        config.s3_engine = cand_s3 if cand_s3.is_file() else None
+    if config.h3_engine is None:
+        cand_h3 = config.engine if config.engine.name == "h3_stream_daemon" else config.engine.with_name("h3_stream_daemon")
+        config.h3_engine = cand_h3 if cand_h3.is_file() else None
+    if config.engine_type == "h3" and not (config.h3_engine and config.h3_engine.is_file() and config.h3_models.is_dir()):
+        if config.s3_engine and config.s3_engine.is_file():
+            LOG.warning("H3 engine/models unavailable; falling back to vidu-s3")
+            config.engine_type = "vidu-s3"
     if config.moss is None:
         config.moss = config.models / "tts" / "moss-tts-nano-onnx"
     if config.asr is None:
@@ -1480,26 +1616,28 @@ def main():
         config.vad = config.models / "vad" / "silero_vad.onnx"
     config.work.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    profile = detect_gpu_profile(config.engine)
+    profile = detect_gpu_profile(config.s3_engine or config.engine)
     config.engine_flags = profile["flags"]
     if config.size is None:
         config.size = profile["default_size"]
     LOG.info(
-        "GPU profile: %s (%.1f GiB VRAM, mxfp8=%s) -> engine flags %s, initial size %s",
+        "GPU profile: %s (%.1f GiB VRAM, mxfp8=%s) -> active engine=%s (s3=%s, h3=%s), initial size %s",
         profile["compute"], profile["vram_gib"], profile["mxfp8_supported"],
-        " ".join(config.engine_flags) or "(default)", config.size,
+        config.engine_type, bool(config.s3_engine), bool(config.h3_engine and config.h3_models.is_dir()),
+        config.size,
     )
     service = Service(config)
-    # 96 KiB covers an SDP offer and the LLM form; a portrait upload is the only large body,
-    # and 24 MiB is well past any camera JPEG while still refusing a file meant to exhaust memory.
-    app = web.Application(client_max_size=24 * 1024 * 1024)
+    # 64 MiB covers portrait/audio uploads and short try-on video uploads.
+    app = web.Application(client_max_size=64 * 1024 * 1024)
 
     async def lifetime(_app):
-        warmup = asyncio.create_task(service.warmup())
+        service.warmup_task = asyncio.create_task(service.warmup())
         yield
-        warmup.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await warmup
+        for task in (service.warmup_task, service.pregen_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         if service.session:
             await service.session.close()
         await service.worker.close()
@@ -1522,15 +1660,23 @@ def main():
     app.router.add_post("/api/avatar-live/llm/test", service.test_dialogue)
     app.router.add_get("/api/avatar-live/poster", poster)
     app.router.add_post("/api/avatar-live/portrait", service.set_portrait)
+    app.router.add_post("/api/avatar-live/engine", service.set_engine)
     app.router.add_post("/api/avatar-live/voice", service.set_voice)
     app.router.add_post("/api/avatar-live/voice/clone", service.clone_voice)
     app.router.add_post("/api/avatar-live/voice/preview", service.preview_clone_voice)
     app.router.add_post("/api/avatar-live/voice/save", service.save_clone_voice)
     app.router.add_post("/api/avatar-live/offer", service.offer)
     app.router.add_get("/api/avatar-live/stream", service.stream)
+    tryon_service = wearact_live.WearActTryOnService()
+    tryon_service.register_routes(app)
+    swap_service = loxi_live.LoxiSwapService()
+    swap_service.register_routes(app)
     app.router.add_get("/", index)
     app.router.add_get("/avatar-live.html", index)
     app.router.add_static("/assets", config.dist / "assets")
+    bench_dir = os.environ.get("LOCAVATAR_BENCHMARK_DIR", "").strip()
+    if bench_dir and Path(bench_dir).is_dir():
+        app.router.add_static("/benchmark", Path(bench_dir).resolve(), show_index=True)
     web.run_app(app, host=config.host, port=config.port, access_log_format='%a %t "%r" %s %b')
 
 
