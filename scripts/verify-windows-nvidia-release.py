@@ -81,6 +81,13 @@ def release_lock(lock):
     (lock/"owner.json").unlink()
     lock.rmdir()
 
+def complete_gate(lock,evidence,manifest):
+    # All build and smoke commands have finished before the success path.
+    release_lock(lock)
+    evidence["status"]="passed"
+    evidence["finished_utc"]=datetime.datetime.now(datetime.timezone.utc).isoformat()
+    Path(manifest).write_text(json.dumps(evidence,indent=2,ensure_ascii=False),encoding="utf-8")
+
 def should_test_nanovsr(path,required):
     exists=Path(path).is_file()
     if required and not exists:
@@ -254,17 +261,16 @@ def main():
                                for x in [*sorted(artifacts.iterdir()),payload/"locavatar-desktop.exe"] if x.is_file()]
         if git(root,"rev-parse","HEAD")!=evidence["source_commit"] or git(root,"status","--porcelain=v1","--untracked-files=all"):
             raise ValueError("Source revision changed during release gate")
-        evidence["status"]="passed"
-        evidence["finished_utc"]=datetime.datetime.now(datetime.timezone.utc).isoformat()
-        save()
+        complete_gate(lock,evidence,manifest)
+        lock=None
         print("PASS: packaging/native gate only; see excluded acceptance items in",manifest)
         return 0
     except Exception as exc:
         evidence["status"]="failed";evidence["error"]=str(exc);save()
         print("FAIL:",exc,file=sys.stderr)
         return 1
-    finally:
-        if lock is not None:release_lock(lock)
+    # On failure/timeout/interruption retain the lock. Descendant Windows build
+    # processes may survive a timed-out direct subprocess: investigate manually.
 
 if __name__=="__main__":
     sys.exit(main())

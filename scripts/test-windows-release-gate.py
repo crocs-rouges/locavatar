@@ -124,5 +124,15 @@ class ReleaseGateTests(unittest.TestCase):
             a.write_bytes(raw+raw);b.write_bytes((raw+raw).replace(b"_UNK",b"_NSS"))
             with self.assertRaises(ValueError):gate.verify_desktop(a,b)
 
+
+    def test_lock_cleanup_must_succeed_before_passed_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);lock=gate.acquire_lock(root)
+            manifest=root/"receipt.json";evidence={"status":"running"}
+            manifest.write_text(json.dumps(evidence))
+            (lock/"unexpected").write_bytes(b"do not erase")
+            with self.assertRaises(OSError):gate.complete_gate(lock,evidence,manifest)
+            self.assertEqual(json.loads(manifest.read_text())["status"],"running")
+
 if __name__ == "__main__":
     unittest.main()

@@ -79,8 +79,9 @@ before inference. Native/NanoVSR receipts must match their exact output size,
 24 fps, 24 unique-capable frames, silent idle and audible speech.
 
 A per-checkout build-win/.windows-release-gate.lock excludes concurrent gates.
-If the process is forcibly terminated, inspect owner.json and confirm the PID
-and child build processes have stopped before removing a stale lock. Do not
+On any failure, timeout or forcible termination the lock is intentionally retained.
+Inspect owner.json and confirm the PID
+and all descendant build processes have stopped before removing a stale lock. Do not
 run other manual packaging commands against the same checkout during a gate.
 App/engine process guards are point-in-time checks, not an exclusive GPU lock.
 
@@ -88,3 +89,8 @@ The distributed setup copy is extracted, its runtime resource allowlist is
 checked, and all distributed helper scripts receive SHA256 receipts. Tauri
 2.11 writes __TAURI_BUNDLE_TYPE_VAR_NSS during NSIS bundling and restores the
 Cargo binary to UNK afterwards. No other binary differences are allowed.
+
+NanoVSR proof: the native live worker constructs NanoVsr when --nanovsr is
+present and directly calls upscaler->upscale per window (vidu_generate.cpp).
+NanoVsr loads the requested safetensors and has no ordinary-interpolation
+fallback. The gate supplies the existing weights, not just an output-size flag.
