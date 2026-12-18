@@ -30,7 +30,7 @@ Push-Location $desktop
 try {
     $env:CARGO_TARGET_DIR = $CargoTargetDirectory
     $env:LOCAVATAR_NVIDIA_RELEASE = '1'
-    & npm.cmd run tauri build -- --config src-tauri/tauri.nvidia.conf.json --bundles nsis --ci
+    & npm.cmd run tauri build -- --config src-tauri/tauri.nvidia.conf.json --bundles nsis --ci -- --locked
     if ($LASTEXITCODE -ne 0) { throw "Tauri installer build failed ($LASTEXITCODE)." }
 } finally {
     $env:CARGO_TARGET_DIR = $oldTarget
