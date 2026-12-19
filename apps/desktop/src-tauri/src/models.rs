@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 
 pub const MANIFEST_FILE: &str = "model-manifest.json";
+pub const H3_MANIFEST_FILE: &str = "h3-model-manifest.json";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Manifest {
@@ -561,6 +562,66 @@ pub fn seed_from(src: &Path, root: &Path) -> Result<usize, String> {
     Ok(linked)
 }
 
+/// Removes only the files (and `.partial` scratch files) listed for `component_id`
+/// inside `root`. Empty subdirectories inside `root` are pruned afterward.
+pub fn delete_component(manifest: &Manifest, component_id: &str, root: &Path) -> Result<usize, String> {
+    let component = manifest
+        .component(component_id)
+        .ok_or_else(|| format!("unknown component: {component_id}"))?;
+    let mut removed = 0usize;
+    for f in &component.files {
+        let rel = Path::new(&f.path);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)))
+        {
+            return Err(format!("unsafe manifest path: {}", f.path));
+        }
+        let dst = root.join(rel);
+        for candidate in [dst.clone(), partial_path(&dst)] {
+            if candidate.is_file() {
+                std::fs::remove_file(&candidate)
+                    .map_err(|e| format!("remove {}: {e}", candidate.display()))?;
+                removed += 1;
+            }
+        }
+        let mut cur = dst.parent();
+        while let Some(dir) = cur {
+            if dir == root {
+                break;
+            }
+            if std::fs::remove_dir(dir).is_err() {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+    Ok(removed)
+}
+
+/// Returns true when `h3_root` holds the minimum Realita H3 weights required by
+/// `h3_bundle.py` / `h3_stream_daemon` (any supported DiT variant, Qwen3-VL text
+/// encoder, tokenizer, and condition/video VAE).
+pub fn h3_core_ready(h3_root: &Path) -> bool {
+    let has_dit = [
+        "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_nvfp4_convrot.safetensors",
+        "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_svdquant_nvfp4.safetensors",
+        "diffusion_models/minimax_h3_sensenova_realita_v1_pruned_int8_convrot.safetensors",
+    ]
+    .iter()
+    .any(|rel| h3_root.join(rel).is_file());
+    let has_te = [
+        "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_convrot.safetensors",
+        "text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors",
+    ]
+    .iter()
+    .any(|rel| h3_root.join(rel).is_file());
+    let has_tok = h3_root.join("tokenizer/tokenizer.json").is_file();
+    let has_cond_vae = h3_root.join("vae/minimax_h3_video_vae_fp16.safetensors").is_file();
+    has_dit && has_te && has_tok && has_cond_vae
+}
+
 pub fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent("LocAvatar/0.1 (+https://github.com/locraftapp/locavatar)")
@@ -585,6 +646,53 @@ mod tests {
             .join("resources")
             .join(MANIFEST_FILE);
         Manifest::load(&path).expect("manifest loads")
+    }
+
+    #[test]
+    fn h3_manifest_is_valid_and_pinned() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(H3_MANIFEST_FILE);
+        let m = Manifest::load(&path).expect("h3 manifest loads");
+        assert_eq!(m.schema, 1);
+        assert_eq!(m.repo, "locraftapp/h3-realtime");
+        assert_eq!(m.revision.len(), 40);
+        assert!(m.revision.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(m.components.iter().any(|c| c.id == "h3_dit_nvfp4"));
+        assert!(m.components.iter().any(|c| c.id == "h3_text_encoder"));
+        assert!(m.components.iter().any(|c| c.id == "h3_vae_core"));
+        for c in &m.components {
+            assert!(!c.files.is_empty());
+            for f in &c.files {
+                assert_eq!(f.sha256.len(), 64, "invalid sha256 for {}", f.path);
+                assert!(f.sha256.chars().all(|ch| ch.is_ascii_hexdigit()));
+                assert!(f.size > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn delete_component_removes_only_declared_files() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(H3_MANIFEST_FILE);
+        let m = Manifest::load(&path).expect("h3 manifest loads");
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("locavatar-h3-del-{nonce}"));
+        let target = root.join("vae/fast_h3_vae_noncausal_24l_bf16.safetensors");
+        let keep = root.join("vae/keep-me.txt");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"dummy").unwrap();
+        std::fs::write(&keep, b"stay").unwrap();
+
+        let removed = delete_component(&m, "h3_vae_sol24", &root).unwrap();
+        assert_eq!(removed, 1);
+        assert!(!target.exists());
+        assert!(keep.is_file());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

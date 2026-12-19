@@ -7,6 +7,15 @@ export interface VoiceEntry {
   cloned?: boolean;
 }
 
+export interface VideoEngineOption {
+  key: string;
+  name: string;
+  available?: boolean;
+  models_ready?: boolean;
+  binary_ready?: boolean;
+  reason?: string | null;
+}
+
 export interface ServerStatus {
   phase: "loading" | "generating_idle" | "generating_intro" | "ready" | "error" | string;
   error?: string | null;
@@ -22,6 +31,8 @@ export interface ServerStatus {
   output_height: number;
   voices: VoiceEntry[];
   voice: string;
+  video_engine?: string;
+  video_engines?: VideoEngineOption[];
   server_clock_ms?: number;
 }
 
@@ -76,6 +87,22 @@ export async function updatePortrait(
     const err = await res.text();
     throw new Error(err || `Portrait HTTP ${res.status}`);
   }
+}
+
+export async function switchVideoEngine(
+  baseEndpoint: string,
+  engine: string
+): Promise<{ video_engine?: string; phase?: string; unchanged?: boolean }> {
+  const res = await fetch(buildApiUrl(baseEndpoint, "/api/avatar-live/engine"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ engine }),
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `Engine switch HTTP ${res.status}`);
+  }
+  return res.json();
 }
 
 export async function switchVoice(baseEndpoint: string, voice: string): Promise<void> {

@@ -1447,7 +1447,8 @@ details.demo-log > summary .headline {
   gap: var(--lc-space-sm);
 }
 
-.startup-card .spin {
+.startup-card .spin,
+.spin {
   animation: startup-spin 1s linear infinite;
 }
 
@@ -1455,4 +1456,99 @@ details.demo-log > summary .headline {
   to {
     transform: rotate(360deg);
   }
+}
+
+/* Video Model Switcher (Live Workspace) */
+.video-model-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--lc-stroke);
+}
+
+.video-model-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.video-model-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: var(--lc-radius-md);
+  font: var(--lc-font-caption);
+  line-height: 1.4;
+}
+
+.video-model-notice.info {
+  background: var(--lc-accent-soft);
+  color: var(--lc-accent-strong);
+  border: 1px solid var(--lc-accent-stroke);
+}
+
+.video-model-notice.warn {
+  background: var(--lc-warning-soft);
+  color: var(--lc-warning);
+  border: 1px solid var(--lc-stroke);
+}
+
+.video-model-notice.error {
+  background: var(--lc-danger-soft);
+  color: var(--lc-danger);
+  border: 1px solid var(--lc-stroke);
+}
+
+/* Model Manager Download Progress & H3 Info Bar */
+.model-download-banner {
+  gap: 8px;
+  border-color: var(--lc-accent-stroke);
+  background: var(--lc-surface);
+}
+
+.model-download-banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.model-progress-track {
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--lc-surface-muted);
+}
+
+.model-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--lc-accent-gradient);
+  transition: width 0.25s ease;
+}
+
+.model-download-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.h3-family-info-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--lc-radius-md);
+  background: var(--lc-surface-muted);
+  border: 1px solid var(--lc-stroke);
+}
+
+.status-dot.accent {
+  background: var(--lc-accent-strong);
 }

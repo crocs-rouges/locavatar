@@ -29,9 +29,24 @@ const CROSSFADE_FRAMES: usize = 5;
 #[derive(Clone)]
 pub struct EnginePaths {
     pub engine_path: PathBuf,
+    pub h3_engine_path: Option<PathBuf>,
+    pub h3_worker_script: Option<PathBuf>,
+    pub h3_model_root: PathBuf,
     pub model_root: PathBuf,
     pub image_path: PathBuf,
     pub work_dir: PathBuf,
+    pub initial_video_engine: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct VideoEngineOption {
+    pub key: String,
+    pub name: String,
+    pub available: bool,
+    pub models_ready: bool,
+    pub binary_ready: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Serialize)]
@@ -50,6 +65,8 @@ pub struct StatusSnapshot {
     pub output_height: u32,
     pub voices: Vec<VoiceInfo>,
     pub voice: String,
+    pub video_engine: String,
+    pub video_engines: Vec<VideoEngineOption>,
     pub server_clock_ms: u128,
 }
 
@@ -96,6 +113,7 @@ pub struct NativeEngineState {
     pub output_dims: RwLock<(u32, u32)>,
     pub portrait_png: RwLock<PathBuf>,
     pub current_voice: RwLock<String>,
+    pub video_engine: RwLock<String>,
     pub worker: Mutex<Option<NativeWorker>>,
     pub tts: Mutex<Option<MossTts>>,
     pub asr: Mutex<Option<SenseVoiceAsr>>,
@@ -112,6 +130,11 @@ impl NativeEngineState {
     pub fn new(paths: EnginePaths) -> Arc<Self> {
         let vad_path = paths.model_root.join("vad").join("silero_vad.onnx");
         let portrait_png = paths.work_dir.join("portrait_fitted.png");
+        let initial_engine = if paths.initial_video_engine == "h3" {
+            "h3".to_string()
+        } else {
+            "vidu-s3".to_string()
+        };
         Arc::new(Self {
             paths,
             phase: RwLock::new("loading".to_string()),
@@ -124,6 +147,7 @@ impl NativeEngineState {
             output_dims: RwLock::new((288, 512)),
             portrait_png: RwLock::new(portrait_png),
             current_voice: RwLock::new(String::new()),
+            video_engine: RwLock::new(initial_engine),
             worker: Mutex::new(None),
             tts: Mutex::new(None),
             asr: Mutex::new(None),
@@ -137,6 +161,95 @@ impl NativeEngineState {
         })
     }
 
+    pub fn video_engine_catalog(&self) -> Vec<VideoEngineOption> {
+        let s3_binary = self.paths.engine_path.is_file();
+        let s3_models = self.paths.model_root.join("avatar-mini-int4.json").is_file()
+            && self.paths.model_root.join("diffusion_models").is_dir();
+        let s3_available = s3_binary && s3_models;
+        let s3_reason = if s3_available {
+            None
+        } else if !s3_binary {
+            Some("vidu_generate binary not found".to_string())
+        } else {
+            Some("Vidu S3 weights not downloaded".to_string())
+        };
+
+        let h3_models = crate::models::h3_core_ready(&self.paths.h3_model_root);
+        let h3_binary = self
+            .paths
+            .h3_engine_path
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+            && self
+                .paths
+                .h3_worker_script
+                .as_ref()
+                .is_some_and(|p| p.is_file());
+        let h3_available = h3_binary && h3_models;
+        let h3_reason = if h3_available {
+            None
+        } else if !h3_models && !h3_binary {
+            Some("Realita H3 weights and h3_stream_daemon engine are not installed".to_string())
+        } else if !h3_models {
+            Some("Realita H3 models not downloaded — install in Settings → Models".to_string())
+        } else {
+            Some("h3_stream_daemon engine binary not found — configure in Settings → Engine".to_string())
+        };
+
+        vec![
+            VideoEngineOption {
+                key: "vidu-s3".to_string(),
+                name: "Vidu S3 Avatar Mini".to_string(),
+                available: s3_available,
+                models_ready: s3_models,
+                binary_ready: s3_binary,
+                reason: s3_reason,
+            },
+            VideoEngineOption {
+                key: "h3".to_string(),
+                name: "SenseNova-Realita (H3)".to_string(),
+                available: h3_available,
+                models_ready: h3_models,
+                binary_ready: h3_binary,
+                reason: h3_reason,
+            },
+        ]
+    }
+
+    fn resolve_python_bin(&self) -> PathBuf {
+        if let Some(env_py) = std::env::var_os("LOCAVATAR_PYTHON").filter(|v| !v.is_empty()) {
+            return PathBuf::from(env_py);
+        }
+        if let Some(script) = &self.paths.h3_worker_script {
+            if let Some(repo_root) = script.ancestors().nth(5) {
+                for candidate in [
+                    repo_root.join(".venv").join("Scripts").join("python.exe"),
+                    repo_root.join(".venv").join("bin").join("python"),
+                ] {
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+        if cfg!(target_os = "windows") {
+            PathBuf::from("python")
+        } else {
+            PathBuf::from("python3")
+        }
+    }
+
+    fn engine_binary_ready(&self, engine: &str) -> bool {
+        match engine {
+            "h3" => {
+                crate::models::h3_core_ready(&self.paths.h3_model_root)
+                    && self.paths.h3_engine_path.as_ref().is_some_and(|p| p.is_file())
+                    && self.paths.h3_worker_script.as_ref().is_some_and(|p| p.is_file())
+            }
+            _ => self.paths.engine_path.is_file(),
+        }
+    }
+
     pub async fn log(&self, msg: impl Into<String>) {
         let s = msg.into();
         let mut g = self.logs.lock().await;
@@ -147,7 +260,48 @@ impl NativeEngineState {
     }
 
     async fn spawn_video(&self, image: PathBuf, dims: (u32, u32), scale: u32) -> Result<NativeWorker, String> {
+        let engine = self.video_engine.read().await.clone();
+        self.spawn_video_for(&engine, image, dims, scale).await
+    }
+
+    async fn spawn_video_for(&self, engine: &str, image: PathBuf, dims: (u32, u32), scale: u32) -> Result<NativeWorker, String> {
         let paths = self.paths.clone();
+        if engine == "h3" {
+            if !crate::models::h3_core_ready(&paths.h3_model_root) {
+                return Err(format!(
+                    "Realita H3 models are incomplete under {}. Download them in Settings → Models.",
+                    paths.h3_model_root.display()
+                ));
+            }
+            let daemon_bin = paths
+                .h3_engine_path
+                .clone()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "h3_stream_daemon binary not found; configure its path in Settings → Engine.".to_string())?;
+            let worker_script = paths
+                .h3_worker_script
+                .clone()
+                .filter(|p| p.is_file())
+                .ok_or_else(|| "h3_live_worker.py not found in repository.".to_string())?;
+            let python_bin = self.resolve_python_bin();
+            return tokio::task::spawn_blocking(move || {
+                NativeWorker::spawn_h3(
+                    &python_bin,
+                    &worker_script,
+                    &daemon_bin,
+                    &paths.h3_model_root,
+                    &paths.model_root,
+                    &image,
+                    &paths.work_dir,
+                    dims.0,
+                    dims.1,
+                    scale,
+                )
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+
         tokio::task::spawn_blocking(move || {
             NativeWorker::spawn(&paths.engine_path, &paths.model_root, &image, &paths.work_dir,
                 dims.0, dims.1, scale, &[])
@@ -217,7 +371,16 @@ impl NativeEngineState {
                 (src, dims)
             }
         };
-        let receipt = AppliedPortrait::new(&src, &size, &fit, self.paths.engine_path.is_file());
+        let active_engine = {
+            let requested = self.video_engine.read().await.clone();
+            if requested == "h3" && !self.engine_binary_ready("h3") && self.engine_binary_ready("vidu-s3") {
+                *self.video_engine.write().await = "vidu-s3".to_string();
+                "vidu-s3".to_string()
+            } else {
+                requested
+            }
+        };
+        let receipt = AppliedPortrait::new(&src, &size, &fit, self.engine_binary_ready(&active_engine));
         drop(src);
         *self.avatar_dims.write().await = (aw, ah);
         *self.output_dims.write().await = (ow, oh);
@@ -227,29 +390,20 @@ impl NativeEngineState {
         // The native video engine is optional: without it the app still runs,
         // with TTS/ASR available and video generation disabled.
         if receipt.native {
-            self.log(format!("Spawning native vidu_generate worker ({}x{}, scale={})", aw, ah, scale)).await;
+            self.log(format!("Spawning native {active_engine} worker ({}x{}, scale={})", aw, ah, scale)).await;
 
-            let worker = NativeWorker::spawn(
-                &self.paths.engine_path,
-                &self.paths.model_root,
-                &out_png,
-                &self.paths.work_dir,
-                aw,
-                ah,
-                scale,
-                &[],
-            )?;
+            let worker = self.spawn_video_for(&active_engine, out_png.clone(), (aw, ah), scale).await?;
             let w_w = worker.width;
             let w_h = worker.height;
             *self.output_dims.write().await = (w_w, w_h);
             *self.worker.lock().await = Some(worker);
 
             *self.phase.write().await = "generating_idle".to_string();
-            self.log("Rendering 3 idle loop clips...").await;
+            self.log("Rendering idle loop clips...").await;
             let idle = self.generate_idle_loop(w_w, w_h).await?;
             *self.idle_loop.write().await = Some(idle);
         } else {
-            self.log("vidu_generate not found: video disabled, audio-only mode.").await;
+            self.log(format!("{active_engine} engine not found: video disabled, audio-only mode.")).await;
         }
 
         let moss_dir = self.paths.model_root.join("tts").join("moss-tts-nano-onnx");
@@ -286,8 +440,46 @@ impl NativeEngineState {
         let frame_rgb_bytes = (width * height * 3) as usize;
         let frame_pcm_bytes = 8000usize;
 
+        let active_engine = self.video_engine.read().await.clone();
         let mut worker_guard = self.worker.lock().await;
         let worker = worker_guard.as_mut().ok_or("Worker not running")?;
+
+        if active_engine == "h3" {
+            // Single seamless ping-pong clip for Realita H3 (matching vidu_live.py).
+            let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let mut rgbs = Vec::new();
+            let mut pcms = Vec::new();
+            worker.render_stream(id, 3.0, true, IDLE_SEEDS[0], None, |chunk| {
+                for f in 0..chunk.count {
+                    let r0 = f * frame_rgb_bytes;
+                    let r1 = r0 + frame_rgb_bytes;
+                    if r1 <= chunk.rgb.len() {
+                        rgbs.push(chunk.rgb[r0..r1].to_vec());
+                    }
+                    let p0 = f * frame_pcm_bytes;
+                    let p1 = p0 + frame_pcm_bytes;
+                    if p1 <= chunk.pcm.len() {
+                        pcms.push(chunk.pcm[p0..p1].to_vec());
+                    } else {
+                        pcms.push(vec![0u8; frame_pcm_bytes]);
+                    }
+                }
+                Ok(())
+            })?;
+            let n = rgbs.len();
+            if n > 2 {
+                let mut rev_rgb: Vec<Vec<u8>> = rgbs[1..n - 1].iter().rev().cloned().collect();
+                let rev_pcm = vec![vec![0u8; frame_pcm_bytes]; rev_rgb.len()];
+                rgbs.append(&mut rev_rgb);
+                pcms.extend(rev_pcm);
+            }
+            return Ok(RenderedClip {
+                width,
+                height,
+                frames_rgb: rgbs,
+                frames_pcm: pcms,
+            });
+        }
 
         for seed in IDLE_SEEDS {
             let id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
@@ -351,6 +543,8 @@ impl NativeEngineState {
             output_height: oh,
             voices,
             voice,
+            video_engine: self.video_engine.read().await.clone(),
+            video_engines: self.video_engine_catalog(),
             server_clock_ms: now_ms,
         }
     }
@@ -403,6 +597,7 @@ pub async fn start_http_server(state: Arc<NativeEngineState>, port: u16) -> Resu
         .route("/api/avatar-live/status", get(handle_status))
         .route("/api/avatar-live/poster", get(handle_poster))
         .route("/api/avatar-live/portrait", post(handle_portrait))
+        .route("/api/avatar-live/engine", post(handle_engine))
         .route("/api/avatar-live/voice", post(handle_voice))
         .route("/api/avatar-live/voice/clone", post(handle_voice_clone))
         .route("/api/avatar-live/voice/preview", post(handle_voice_preview))
@@ -496,7 +691,8 @@ async fn handle_portrait(
         },
     };
 
-    let receipt = AppliedPortrait::new(&src, &size, &fit, st.paths.engine_path.is_file());
+    let active_engine = st.video_engine.read().await.clone();
+    let receipt = AppliedPortrait::new(&src, &size, &fit, st.engine_binary_ready(&active_engine));
     if applied.as_ref() == Some(&receipt) && st.can_reuse_portrait(&receipt).await {
         return Json(serde_json::json!({
             "size": size, "fit": fit, "phase": "ready", "unchanged": true
@@ -563,6 +759,93 @@ async fn handle_portrait(
     Json(serde_json::json!({
         "size": size, "fit": fit, "phase": "ready", "unchanged": false
     })).into_response()
+}
+
+#[derive(Deserialize)]
+struct EngineSwitchReq {
+    engine: String,
+}
+
+async fn handle_engine(
+    State(st): State<Arc<NativeEngineState>>,
+    Json(req): Json<EngineSwitchReq>,
+) -> Response {
+    let target = req.engine.trim().to_string();
+    let catalog = st.video_engine_catalog();
+    let Some(entry) = catalog.iter().find(|item| item.key == target) else {
+        return (StatusCode::BAD_REQUEST, format!("Unsupported video engine: {target}")).into_response();
+    };
+    if !entry.available {
+        let detail = entry
+            .reason
+            .clone()
+            .unwrap_or_else(|| format!("Video engine '{target}' is not available"));
+        return (StatusCode::BAD_REQUEST, detail).into_response();
+    }
+
+    let Ok(mut applied) = st.video_lease.try_lock() else {
+        return (StatusCode::CONFLICT, "A call or portrait update is already active").into_response();
+    };
+    if !matches!(st.phase.read().await.as_str(), "ready" | "error") {
+        return (StatusCode::CONFLICT, "Wait for the desktop to be ready and stop any active call").into_response();
+    }
+
+    let previous_engine = st.video_engine.read().await.clone();
+    if previous_engine == target && st.phase.read().await.as_str() == "ready" {
+        let alive = st.worker.lock().await.as_mut().is_some_and(|w| w.is_alive());
+        if alive {
+            return Json(serde_json::json!({
+                "video_engine": target,
+                "phase": "ready",
+                "unchanged": true
+            }))
+            .into_response();
+        }
+    }
+
+    let portrait_png = st.portrait_png.read().await.clone();
+    let dims = *st.avatar_dims.read().await;
+    let size = st.size.read().await.clone();
+    let fit = st.fit.read().await.clone();
+    let scale = parse_size_preset(&size).map(|(_, s)| s).unwrap_or(1);
+
+    st.log(format!("Switching avatar video engine: {previous_engine} -> {target}")).await;
+    *st.phase.write().await = "loading".to_string();
+    *st.error.write().await = None;
+    let had_worker = st.worker.lock().await.take().is_some();
+
+    let worker = match st.spawn_video_for(&target, portrait_png.clone(), dims, scale).await {
+        Ok(w) => w,
+        Err(err) => {
+            *st.video_engine.write().await = previous_engine;
+            return st.recover_portrait(had_worker, err).await;
+        }
+    };
+
+    let (width, height) = (worker.width, worker.height);
+    *st.video_engine.write().await = target.clone();
+    *st.output_dims.write().await = (width, height);
+    *st.idle_loop.write().await = None;
+    *st.worker.lock().await = Some(worker);
+
+    *st.phase.write().await = "generating_idle".to_string();
+    match st.generate_idle_loop(width, height).await {
+        Ok(idle) => *st.idle_loop.write().await = Some(idle),
+        Err(e) => st.log(format!("Idle animation unavailable after switching to {target}: {e}")).await,
+    }
+    if let Ok(src) = std::fs::read(st.paths.work_dir.join("applied_portrait.bin"))
+        .or_else(|_| std::fs::read(&st.paths.image_path))
+    {
+        *applied = Some(AppliedPortrait::new(&src, &size, &fit, true));
+    }
+    *st.phase.write().await = "ready".to_string();
+    st.log(format!("Switched avatar video engine to {target}.")).await;
+    Json(serde_json::json!({
+        "video_engine": target,
+        "phase": "ready",
+        "unchanged": false
+    }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1053,11 +1336,16 @@ mod tests {
     #[ignore = "requires local TTS, CUDA engine and model weights"]
     async fn serve_real_desktop_backend() {
         let path = |key| PathBuf::from(std::env::var_os(key).expect(key));
+        let model_root = path("LOCAVATAR_SMOKE_MODELS");
         let paths = EnginePaths {
             engine_path: path("LOCAVATAR_SMOKE_ENGINE"),
-            model_root: path("LOCAVATAR_SMOKE_MODELS"),
+            h3_engine_path: None,
+            h3_worker_script: None,
+            h3_model_root: model_root.join("h3"),
+            model_root,
             image_path: path("LOCAVATAR_SMOKE_PORTRAIT"),
             work_dir: path("LOCAVATAR_SMOKE_WORK"),
+            initial_video_engine: "vidu-s3".to_string(),
         };
         let port = std::env::var("LOCAVATAR_SMOKE_PORT").unwrap().parse().unwrap();
         let state = NativeEngineState::new(paths);
@@ -1304,11 +1592,16 @@ mod portrait_regressions {
         std::fs::create_dir_all(&dir).unwrap();
         let image = dir.join("input.png");
         std::fs::write(&image, include_bytes!("../resources/portrait.png")).unwrap();
+        let model_root = dir.join("models");
         EnginePaths {
             engine_path: dir.join("not-present"),
-            model_root: dir.join("models"),
+            h3_engine_path: None,
+            h3_worker_script: None,
+            h3_model_root: model_root.join("h3"),
+            model_root,
             image_path: image,
             work_dir: dir,
+            initial_video_engine: "vidu-s3".to_string(),
         }
     }
 
@@ -1648,6 +1941,41 @@ mod portrait_regressions {
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         assert!(status.sizes.iter().all(|size| !size.ends_with("x2")));
         assert_eq!(state.next_req_id.load(Ordering::Relaxed), revision);
+        assert_eq!(*state.phase.read().await, "ready");
+    }
+
+    #[tokio::test]
+    async fn status_exposes_realita_h3_and_rejects_unavailable_switch() {
+        let paths = paths("h3-switch-check");
+        let dir = paths.work_dir.clone();
+        let state = NativeEngineState::new(paths);
+        *state.phase.write().await = "ready".to_string();
+        let snapshot = state.status_snapshot().await;
+        assert_eq!(snapshot.video_engine, "vidu-s3");
+        assert!(snapshot.video_engines.iter().any(|e| e.key == "vidu-s3"));
+        let h3 = snapshot.video_engines.iter().find(|e| e.key == "h3").expect("h3 catalog entry");
+        assert!(!h3.available);
+        assert!(!h3.models_ready);
+
+        let app = Router::new()
+            .route("/api/avatar-live/engine", post(handle_engine))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let res = client
+            .post(format!("http://{addr}/api/avatar-live/engine"))
+            .json(&serde_json::json!({ "engine": "h3" }))
+            .send()
+            .await
+            .unwrap();
+        let status = res.status();
+        let body = res.text().await.unwrap();
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("Realita H3"), "unexpected body: {body}");
         assert_eq!(*state.phase.read().await, "ready");
     }
 

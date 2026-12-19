@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import bundledPortrait from "../../src-tauri/resources/portrait.png";
 import {
   ChevronRight,
+  Cpu,
+  Download,
   Gauge,
   MessageSquare,
   Mic,
@@ -14,12 +16,15 @@ import {
   UserRound,
 } from "lucide-react";
 import { CloneVoiceModal } from "../components/CloneVoiceModal";
+import type { SettingsTab } from "../components/SettingsModal";
 import {
   buildApiUrl,
   LiveMetrics,
   LlmModelConfig,
   ServerStatus,
+  switchVideoEngine,
   updatePortrait,
+  VideoEngineOption,
   VoiceEntry,
 } from "../lib/api";
 import { formatVoiceDisplayName, inferLanguageFromVoice } from "../lib/audio";
@@ -47,6 +52,7 @@ interface LiveWorkspaceProps {
   onSelectVoice: (voiceId: string) => Promise<void> | void;
   onRefreshVoices: () => void;
   onRefreshStatus: () => Promise<void> | void;
+  onOpenSettings?: (tab?: SettingsTab) => void;
 }
 
 // The wire API encodes native short side and optional post-processing
@@ -73,9 +79,17 @@ export function LiveWorkspace({
   onSelectVoice,
   onRefreshVoices,
   onRefreshStatus,
+  onOpenSettings,
 }: LiveWorkspaceProps) {
   const [size, setSize] = useState("288");
   const [fit, setFit] = useState<"pad" | "crop">("pad");
+  const [switchingEngine, setSwitchingEngine] = useState(false);
+  const [engineNotice, setEngineNotice] = useState<{
+    kind: "info" | "warn" | "error";
+    text: string;
+    actionTab?: SettingsTab;
+    actionLabel?: string;
+  } | null>(null);
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [appliedFileName, setAppliedFileName] = useState("");
   const [previewThumb, setPreviewThumb] = useState<string | null>(null);
@@ -157,9 +171,106 @@ export function LiveWorkspace({
     };
   }, [endpoint]);
 
-  const ready = online && status?.phase === "ready" && !applyingPortrait;
-  const canApply = online && !status?.busy && !requestingMic && callState === "idle" &&
+  const ready = online && status?.phase === "ready" && !applyingPortrait && !switchingEngine;
+  const canApply = online && !status?.busy && !requestingMic && !switchingEngine && callState === "idle" &&
     (ready || status?.phase === "error");
+
+  const videoEngines: VideoEngineOption[] = (() => {
+    const fallback: VideoEngineOption[] = [
+      { key: "vidu-s3", name: "Vidu S3 Avatar Mini", available: true },
+      { key: "h3", name: "SenseNova-Realita (H3)", available: false, models_ready: false, binary_ready: false },
+    ];
+    const reported = status?.video_engines;
+    if (!reported || reported.length === 0) return fallback;
+    const list = [...reported];
+    if (!list.some((item) => item.key === "h3")) {
+      list.push(fallback[1]);
+    }
+    return list;
+  })();
+  const activeVideoEngine = status?.video_engine || "vidu-s3";
+  const activeEngineOption = videoEngines.find((e) => e.key === activeVideoEngine);
+  const activeEngineShortName =
+    activeVideoEngine === "h3"
+      ? "Realita H3"
+      : activeVideoEngine === "vidu-s3"
+        ? "Vidu S3"
+        : activeEngineOption?.name || activeVideoEngine;
+
+  async function handleSelectVideoEngine(nextEngine: string) {
+    if (!nextEngine || switchingEngine || applyingPortrait) return;
+    if (nextEngine === activeVideoEngine) {
+      setEngineNotice(null);
+      return;
+    }
+    const targetOption = videoEngines.find((e) => e.key === nextEngine);
+    if (targetOption && targetOption.available === false) {
+      const needsModels = targetOption.models_ready === false;
+      const needsBinary = targetOption.binary_ready === false;
+      if (needsModels) {
+        setEngineNotice({
+          kind: "warn",
+          text: zh
+            ? "尚未下载 SenseNova-Realita (H3) 模型，请前往「设置 → 模型管理」下载后再切换。"
+            : "SenseNova-Realita (H3) models are not downloaded yet. Install them in Settings → Models.",
+          actionTab: "models",
+          actionLabel: t(locale, "goDownloadH3Models"),
+        });
+      } else if (needsBinary) {
+        setEngineNotice({
+          kind: "warn",
+          text: zh
+            ? "未检测到 Realita H3 推理引擎 (h3_stream_daemon)，请在「设置 → 引擎与服务」中配置路径。"
+            : "h3_stream_daemon binary not found. Configure its path in Settings → Engine.",
+          actionTab: "engine",
+          actionLabel: t(locale, "goEngineSettings"),
+        });
+      } else {
+        setEngineNotice({
+          kind: "warn",
+          text: targetOption.reason || t(locale, "videoModelSwitchFailed"),
+          actionTab: "models",
+          actionLabel: t(locale, "goDownloadH3Models"),
+        });
+      }
+      return;
+    }
+    if (callState !== "idle") {
+      setEngineNotice({
+        kind: "warn",
+        text: zh ? "请先结束当前对话再切换视频模型。" : "End the active call before switching video models.",
+      });
+      return;
+    }
+    setSwitchingEngine(true);
+    setErrorMsg(null);
+    setEngineNotice({
+      kind: "info",
+      text: t(locale, "switchingVideoModel"),
+    });
+    try {
+      await switchVideoEngine(endpoint, nextEngine);
+      setPosterRevision((n) => n + 1);
+      await onRefreshStatus();
+      setEngineNotice(null);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : t(locale, "videoModelSwitchFailed");
+      const missingModels = /model|download|incomplete/i.test(msg);
+      const missingBin = /daemon|binary|engine/i.test(msg);
+      setEngineNotice({
+        kind: "error",
+        text: msg,
+        actionTab: missingModels ? "models" : missingBin ? "engine" : undefined,
+        actionLabel: missingModels
+          ? t(locale, "goDownloadH3Models")
+          : missingBin
+            ? t(locale, "goEngineSettings")
+            : undefined,
+      });
+    } finally {
+      setSwitchingEngine(false);
+    }
+  }
   const sizes = status?.sizes?.length ? status.sizes : ["288"];
   const nativeSizes = sizes.filter((preset) => /^\d+$/.test(preset));
   const nativeSize = nativeSide(size);
@@ -762,12 +873,75 @@ export function LiveWorkspace({
                 {locale === "zh" ? "数字人形象" : "Avatar Portrait"}
               </span>
               <span className="hint">
-                {ready ? avatarDimsHint : ""}
+                {ready ? `${activeEngineShortName}${avatarDimsHint ? ` · ${avatarDimsHint}` : ""}` : activeEngineShortName}
               </span>
             </button>
 
             {portraitOpen && (
               <div className="demo-card-body">
+                {/* Video Model Selector (Vidu S3 / SenseNova-Realita H3) */}
+                <div className="video-model-block">
+                  <div className="video-model-row">
+                    <label className="demo-field" style={{ flex: 1 }}>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                        <Cpu size={12} />
+                        {t(locale, "videoModelLabel")}
+                      </span>
+                      <select
+                        data-video-engine
+                        value={activeVideoEngine}
+                        disabled={switchingEngine || applyingPortrait || !online}
+                        onChange={(e) => void handleSelectVideoEngine(e.target.value)}
+                      >
+                        {videoEngines.map((eng) => {
+                          const unavailableTag =
+                            eng.available === false
+                              ? eng.models_ready === false
+                                ? zh
+                                  ? "（未下载模型）"
+                                  : " (Models missing)"
+                                : zh
+                                  ? "（未就绪）"
+                                  : " (Unavailable)"
+                              : "";
+                          return (
+                            <option key={eng.key} value={eng.key}>
+                              {eng.name}{unavailableTag}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </label>
+                    {onOpenSettings && (
+                      <button
+                        type="button"
+                        className="demo-btn demo-btn-quiet"
+                        style={{ alignSelf: "flex-end", height: 32 }}
+                        title={zh ? "管理与下载 Vidu S3 / Realita H3 模型" : "Manage & download video models"}
+                        onClick={() => onOpenSettings("models")}
+                      >
+                        <Download size={13} />
+                        <span>{zh ? "模型" : "Models"}</span>
+                      </button>
+                    )}
+                  </div>
+                  {engineNotice && (
+                    <div className={`video-model-notice ${engineNotice.kind}`} role="status">
+                      <span>{engineNotice.text}</span>
+                      {engineNotice.actionTab && onOpenSettings && (
+                        <button
+                          type="button"
+                          className="demo-btn demo-btn-quiet"
+                          style={{ padding: "3px 9px", fontSize: 11.5 }}
+                          onClick={() => onOpenSettings(engineNotice.actionTab)}
+                        >
+                          {engineNotice.actionLabel}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 <div className="demo-portrait-row">
                   <div
                     className="demo-portrait-thumb"

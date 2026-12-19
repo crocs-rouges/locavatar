@@ -9,6 +9,7 @@
     "targets": ["nsis"],
     "resources": {
       "resources/model-manifest.json": "resources/model-manifest.json",
+      "resources/h3-model-manifest.json": "resources/h3-model-manifest.json",
       "resources/portrait.png": "resources/portrait.png",
       "resources/win-nvidia/vidu_generate.exe": "resources/win-nvidia/vidu_generate.exe",
       "resources/win-nvidia/vidu_worker.dll": "resources/win-nvidia/vidu_worker.dll",

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
-import { SettingsModal } from "./components/SettingsModal";
+import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { LogoMark } from "./design/LogoMark";
 import { fetchStatus, LlmModelConfig, ServerStatus, switchVoice, VoiceEntry } from "./lib/api";
 import { Locale } from "./lib/i18n";
@@ -23,6 +23,7 @@ import { LauncherConfig } from "./views/SettingsView";
 
 const DEFAULT_LAUNCHER: LauncherConfig = {
   enginePath: "build-sm75/vidu_generate",
+  h3EnginePath: "",
   workDir: ".locavatar-work",
   imagePath: "assets/portrait.png",
 };
@@ -31,6 +32,7 @@ const LEGACY_LINUX_MODEL_ROOT = "/data3/tangyuan/locraft/models";
 
 export function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("models");
   const [locale, setLocale] = useState<Locale>(() => {
     return (localStorage.getItem("locavatar.locale") as Locale) || "zh";
   });
@@ -46,6 +48,9 @@ export function App() {
   const [modelRoot, setModelRoot] = useState<string>(() => {
     const saved = localStorage.getItem("locavatar.modelRoot")?.trim();
     return saved && saved !== LEGACY_LINUX_MODEL_ROOT ? saved : "";
+  });
+  const [h3ModelRoot, setH3ModelRoot] = useState<string>(() => {
+    return localStorage.getItem("locavatar.h3ModelRoot")?.trim() || "";
   });
   const [launcher, setLauncher] = useState<LauncherConfig>(() => {
     try {
@@ -107,6 +112,11 @@ export function App() {
   }, [modelRoot]);
 
   useEffect(() => {
+    if (h3ModelRoot.trim()) localStorage.setItem("locavatar.h3ModelRoot", h3ModelRoot.trim());
+    else localStorage.removeItem("locavatar.h3ModelRoot");
+  }, [h3ModelRoot]);
+
+  useEffect(() => {
     localStorage.setItem("locavatar.launcher", JSON.stringify(launcher));
   }, [launcher]);
 
@@ -134,11 +144,13 @@ export function App() {
         }
         return cur;
       });
+      setH3ModelRoot((cur) => cur || defaults.h3_model_root);
       setLauncher((cur) => ({
         enginePath:
           !cur.enginePath || cur.enginePath === DEFAULT_LAUNCHER.enginePath
             ? defaults.engine_path
             : cur.enginePath,
+        h3EnginePath: cur.h3EnginePath?.trim() ? cur.h3EnginePath : defaults.h3_engine_path,
         workDir:
           !cur.workDir || cur.workDir === DEFAULT_LAUNCHER.workDir
             ? defaults.work_dir
@@ -221,7 +233,9 @@ export function App() {
             /[\\/]build[\\/]vidu_generate\.exe$/i.test(launcher.enginePath)
               ? defaults?.engine_path ?? launcher.enginePath
               : launcher.enginePath,
+          h3_engine_path: launcher.h3EnginePath?.trim() || defaults?.h3_engine_path || undefined,
           model_root: modelRoot.trim(),
+          h3_model_root: h3ModelRoot.trim() || defaults?.h3_model_root || undefined,
           // Absolute paths: the raw defaults are relative to the repo root and
           // do not resolve once the app runs from another working directory.
           image_path: defaults?.image_path ?? launcher.imagePath,
@@ -349,7 +363,10 @@ export function App() {
           className={`bar-icon-btn ${settingsOpen ? "active" : ""}`}
           title={locale === "zh" ? "设置（模型管理 / LLM / 音色库 / 引擎）" : "Settings"}
           aria-label={locale === "zh" ? "设置" : "Settings"}
-          onClick={() => setSettingsOpen(true)}
+          onClick={() => {
+            setSettingsTab("models");
+            setSettingsOpen(true);
+          }}
         >
           <Settings size={16} />
         </button>
@@ -419,17 +436,28 @@ export function App() {
           onSelectVoice={handleSelectVoice}
           onRefreshVoices={() => void refreshLocalVoices()}
           onRefreshStatus={refreshStatus}
+          onOpenSettings={(tab = "models") => {
+            setSettingsTab(tab);
+            setSettingsOpen(true);
+          }}
         />
       </main>
 
       {/* Settings Modal: Models / LLM APIs / Voices / Engine */}
       {settingsOpen && (
         <SettingsModal
+          initialTab={settingsTab}
           locale={locale}
           endpoint={endpoint}
           onChangeEndpoint={setEndpoint}
           modelRoot={modelRoot}
           onChangeModelRoot={setModelRoot}
+          h3ModelRoot={h3ModelRoot}
+          onChangeH3ModelRoot={setH3ModelRoot}
+          onModelsChanged={() => {
+            void refreshStatus();
+            void refreshLocalVoices();
+          }}
           launcher={launcher}
           onChangeLauncher={setLauncher}
           llmModels={llmModels}

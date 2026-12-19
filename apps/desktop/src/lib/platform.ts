@@ -14,8 +14,10 @@ export interface PlatformInfo {
 export interface DefaultPaths {
   project_root: string;
   model_root: string;
+  h3_model_root: string;
   work_dir: string;
   engine_path: string;
+  h3_engine_path: string;
   image_path: string;
 }
 
@@ -31,6 +33,9 @@ export interface StartBackendArgs {
   image_path: string;
   work_dir: string;
   port?: number;
+  h3_engine_path?: string;
+  h3_model_root?: string;
+  video_engine?: string;
 }
 
 export interface ModelComponentStatus {
@@ -156,9 +161,15 @@ export async function inspectModels(modelRoot: string): Promise<ModelComponentSt
   return [];
 }
 
-export async function inspectModelsGrouped(modelRoot: string): Promise<ModelModuleStatus[]> {
+export async function inspectModelsGrouped(
+  modelRoot: string,
+  h3ModelRoot?: string
+): Promise<ModelModuleStatus[]> {
   if (isTauriEnv()) {
-    return tauriInvoke<ModelModuleStatus[]>("inspect_models_grouped", { modelRoot });
+    return tauriInvoke<ModelModuleStatus[]>("inspect_models_grouped", {
+      modelRoot,
+      h3ModelRoot: h3ModelRoot?.trim() || null,
+    });
   }
   return [];
 }
@@ -356,4 +367,70 @@ export async function onModelsFinished(
   return listen<{ ok: boolean; error: string | null }>("models:finished", (e) =>
     cb(e.payload),
   );
+}
+
+/* ------------------------------------------------------------------ */
+/* SenseNova-Realita (H3) model provisioning & component management   */
+/* ------------------------------------------------------------------ */
+
+export async function getH3ModelStatus(
+  modelRoot: string,
+  h3ModelRoot?: string,
+): Promise<ModelStatusReport | null> {
+  if (!isTauriEnv()) return null;
+  return tauriInvoke<ModelStatusReport>("h3_models_status", {
+    modelRoot: modelRoot.trim() || null,
+    h3ModelRoot: h3ModelRoot?.trim() || null,
+  });
+}
+
+export async function startH3ModelDownload(
+  components: string[],
+  modelRoot: string,
+  h3ModelRoot?: string,
+): Promise<void> {
+  if (!isTauriEnv()) return;
+  await tauriInvoke<void>("h3_models_download", {
+    components,
+    modelRoot: modelRoot.trim() || null,
+    h3ModelRoot: h3ModelRoot?.trim() || null,
+  });
+}
+
+export async function cancelH3ModelDownload(): Promise<void> {
+  if (!isTauriEnv()) return;
+  await tauriInvoke<void>("h3_models_cancel");
+}
+
+export async function onH3ModelProgress(
+  cb: (p: ModelProgress) => void,
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<ModelProgress>("h3-models:progress", (e) => cb(e.payload));
+}
+
+export async function onH3ModelsFinished(
+  cb: (r: { ok: boolean; error: string | null }) => void,
+): Promise<() => void> {
+  if (!isTauriEnv()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<{ ok: boolean; error: string | null }>("h3-models:finished", (e) =>
+    cb(e.payload),
+  );
+}
+
+export async function deleteModelComponent(
+  manifestKind: "s3" | "h3",
+  componentId: string,
+  modelRoot: string,
+  h3ModelRoot?: string,
+): Promise<number> {
+  if (!isTauriEnv()) return 0;
+  return tauriInvoke<number>("delete_model_component", {
+    manifestKind,
+    componentId,
+    modelRoot: modelRoot.trim() || null,
+    h3ModelRoot: h3ModelRoot?.trim() || null,
+  });
 }
