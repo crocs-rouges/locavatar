@@ -3,7 +3,7 @@ import { Minus, Moon, Settings, Square, Sun, X } from "lucide-react";
 import { SettingsModal, type SettingsTab } from "./components/SettingsModal";
 import { LogoMark } from "./design/LogoMark";
 import { fetchStatus, LlmModelConfig, ServerStatus, switchVoice, VoiceEntry } from "./lib/api";
-import { Locale } from "./lib/i18n";
+import { Locale, t } from "./lib/i18n";
 import {
   closeWindow,
   getDefaultPaths,
@@ -19,7 +19,11 @@ import {
 } from "./lib/platform";
 import { StartupGate } from "./views/StartupGate";
 import { LiveWorkspace } from "./views/LiveWorkspace";
+import { TryOnWorkspace } from "./views/TryOnWorkspace";
+import { SwapWorkspace } from "./views/SwapWorkspace";
 import { LauncherConfig } from "./views/SettingsView";
+
+type WorkspaceTab = "avatar" | "tryon" | "swap";
 
 const DEFAULT_LAUNCHER: LauncherConfig = {
   enginePath: "build-sm75/vidu_generate",
@@ -31,6 +35,7 @@ const DEFAULT_LAUNCHER: LauncherConfig = {
 const LEGACY_LINUX_MODEL_ROOT = "/data3/tangyuan/locraft/models";
 
 export function App() {
+  const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("avatar");
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("models");
   const [locale, setLocale] = useState<Locale>(() => {
@@ -328,7 +333,42 @@ export function App() {
           <b>LocAvatar</b>
         </span>
         <span className="divider" />
-        <span className="page">{locale === "zh" ? "实时语音数字人" : "Live Voice Avatar"}</span>
+        <nav
+          className="demo-segmented mode-switch"
+          role="tablist"
+          aria-label={zh ? "功能切换" : "Workspace mode"}
+        >
+          <button
+            type="button"
+            role="tab"
+            data-nav-tab="avatar"
+            aria-selected={workspaceTab === "avatar"}
+            aria-pressed={workspaceTab === "avatar"}
+            onClick={() => setWorkspaceTab("avatar")}
+          >
+            {t(locale, "navLive")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-nav-tab="tryon"
+            aria-selected={workspaceTab === "tryon"}
+            aria-pressed={workspaceTab === "tryon"}
+            onClick={() => setWorkspaceTab("tryon")}
+          >
+            {t(locale, "navTryOn")}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-nav-tab="swap"
+            aria-selected={workspaceTab === "swap"}
+            aria-pressed={workspaceTab === "swap"}
+            onClick={() => setWorkspaceTab("swap")}
+          >
+            {t(locale, "navSwap")}
+          </button>
+        </nav>
 
         <span className="spacer" />
 
@@ -371,10 +411,20 @@ export function App() {
           <Settings size={16} />
         </button>
 
-        <span className="bar-chip" data-state={chipState}>
-          {chipText}
-        </span>
-        {requiredModelsReady && !startingEngine && engineError && (
+        {workspaceTab === "avatar" ? (
+          <span className="bar-chip" data-state={chipState}>
+            {chipText}
+          </span>
+        ) : workspaceTab === "tryon" ? (
+          <span className="bar-chip" data-state="live">
+            WearAct-480p
+          </span>
+        ) : (
+          <span className="bar-chip" data-state="live">
+            Loxi-Edit
+          </span>
+        )}
+        {workspaceTab === "avatar" && requiredModelsReady && !startingEngine && engineError && (
           <button
             type="button"
             className="demo-btn demo-btn-quiet"
@@ -416,31 +466,51 @@ export function App() {
         )}
       </header>
 
-      {/* Main Live Avatar Workspace */}
+      {/* Main Active Workspace */}
       <main className="demo-main">
-        <LiveWorkspace
-          endpoint={endpoint}
-          modelRoot={modelRoot}
-          workDir={launcher.workDir}
-          defaultImagePath={launcher.imagePath}
-          locale={locale}
-          status={status}
-          online={online}
-          videoAvailable={videoAvailable}
-          voices={voices}
-          activeVoice={effectiveVoice}
-          mossReady={mossReady}
-          llmModels={llmModels}
-          selectedLlmId={selectedLlmId}
-          onSelectLlmId={setSelectedLlmId}
-          onSelectVoice={handleSelectVoice}
-          onRefreshVoices={() => void refreshLocalVoices()}
-          onRefreshStatus={refreshStatus}
-          onOpenSettings={(tab = "models") => {
-            setSettingsTab(tab);
-            setSettingsOpen(true);
-          }}
-        />
+        {workspaceTab === "avatar" ? (
+          <LiveWorkspace
+            endpoint={endpoint}
+            modelRoot={modelRoot}
+            workDir={launcher.workDir}
+            defaultImagePath={launcher.imagePath}
+            locale={locale}
+            status={status}
+            online={online}
+            videoAvailable={videoAvailable}
+            voices={voices}
+            activeVoice={effectiveVoice}
+            mossReady={mossReady}
+            llmModels={llmModels}
+            selectedLlmId={selectedLlmId}
+            onSelectLlmId={setSelectedLlmId}
+            onSelectVoice={handleSelectVoice}
+            onRefreshVoices={() => void refreshLocalVoices()}
+            onRefreshStatus={refreshStatus}
+            onOpenSettings={(tab = "models") => {
+              setSettingsTab(tab);
+              setSettingsOpen(true);
+            }}
+          />
+        ) : workspaceTab === "tryon" ? (
+          <TryOnWorkspace
+            endpoint={endpoint}
+            locale={locale}
+            onOpenSettings={(tab = "models") => {
+              setSettingsTab(tab);
+              setSettingsOpen(true);
+            }}
+          />
+        ) : (
+          <SwapWorkspace
+            endpoint={endpoint}
+            locale={locale}
+            onOpenSettings={(tab = "models") => {
+              setSettingsTab(tab);
+              setSettingsOpen(true);
+            }}
+          />
+        )}
       </main>
 
       {/* Settings Modal: Models / LLM APIs / Voices / Engine */}

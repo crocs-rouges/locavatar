@@ -604,6 +604,10 @@ pub async fn start_http_server(state: Arc<NativeEngineState>, port: u16) -> Resu
         .route("/api/avatar-live/voice/save", post(handle_voice_save))
         .route("/api/avatar-live/llm/test", post(handle_llm_test))
         .route("/api/avatar-live/native-ws", get(handle_native_ws))
+        .route("/api/tryon/status", get(handle_tryon_status))
+        .route("/api/tryon/run", post(handle_tryon_run))
+        .route("/api/swap/status", get(handle_swap_status))
+        .route("/api/swap/run", post(handle_swap_run))
         .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state);
@@ -1001,6 +1005,70 @@ async fn handle_llm_test(Json(cfg): Json<DialogueConfig>) -> Response {
         .into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
     }
+}
+
+async fn handle_tryon_status(State(st): State<Arc<NativeEngineState>>) -> Response {
+    let vsr_available = st.upscaler.available(&st.paths.model_root, false);
+    Json(serde_json::json!({
+        "available": false,
+        "busy": false,
+        "engine_name": "WearAct-480p (FP8 + LightVAE)",
+        "models": [
+            {
+                "id": "wearact-480p",
+                "name": "WearAct-480p (FP8 + LightVAE)",
+                "available": false
+            }
+        ],
+        "resolutions": ["480x832", "384x672", "320x576"],
+        "default_resolution": "480x832",
+        "vsr_available": vsr_available,
+        "repo_url": "https://github.com/locraftapp/locavatar",
+        "hf_model_url": "https://huggingface.co/locraftapp/wearact-480p-fp8",
+        "presets": [],
+        "last_metrics": null
+    }))
+    .into_response()
+}
+
+async fn handle_tryon_run() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "WearAct-480p native engine is not configured on this desktop host. Connect Settings → Engine to a WearAct service endpoint (apps/web/run-wearact-demo.sh) or build wearact_native.",
+    )
+        .into_response()
+}
+
+async fn handle_swap_status(State(st): State<Arc<NativeEngineState>>) -> Response {
+    let vsr_available = st.upscaler.available(&st.paths.model_root, false);
+    Json(serde_json::json!({
+        "available": false,
+        "busy": false,
+        "engine_name": "Loxi-Edit (FP8 + SageAttn INT8)",
+        "models": [
+            {
+                "id": "loxi-edit-fp8",
+                "name": "Loxi-Edit (FP8 + SageAttn INT8)",
+                "available": false
+            }
+        ],
+        "resolutions": ["480p_rt", "480p_light", "384x672", "480x832", "320x576"],
+        "default_resolution": "480p_rt",
+        "vsr_available": vsr_available,
+        "repo_url": "https://github.com/locraftapp/locavatar",
+        "upstream_url": "https://github.com/Soul-AILab/Loxi-Edit",
+        "presets": [],
+        "last_metrics": null
+    }))
+    .into_response()
+}
+
+async fn handle_swap_run() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Loxi-Edit native engine is not configured on this desktop host. Connect Settings → Engine to a Loxi-Edit service endpoint (apps/web/run-loxi-demo.sh) or build loxi_native.",
+    )
+        .into_response()
 }
 
 fn pack_av_frame(width: u32, height: u32, rgb: &[u8], pcm: &[u8]) -> Vec<u8> {
@@ -1977,6 +2045,64 @@ mod portrait_regressions {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(body.contains("Realita H3"), "unexpected body: {body}");
         assert_eq!(*state.phase.read().await, "ready");
+    }
+
+    #[tokio::test]
+    async fn tryon_and_swap_status_routes_report_single_model_and_vsr_flag() {
+        let paths = paths("tryon-swap-status");
+        let dir = paths.work_dir.clone();
+        let state = NativeEngineState::new(paths);
+        let app = Router::new()
+            .route("/api/tryon/status", get(handle_tryon_status))
+            .route("/api/tryon/run", post(handle_tryon_run))
+            .route("/api/swap/status", get(handle_swap_status))
+            .route("/api/swap/run", post(handle_swap_run))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let tryon: serde_json::Value = client
+            .get(format!("http://{addr}/api/tryon/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tryon["models"].as_array().unwrap().len(), 1);
+        assert_eq!(tryon["models"][0]["id"], "wearact-480p");
+        assert_eq!(tryon["vsr_available"], false);
+
+        let swap: serde_json::Value = client
+            .get(format!("http://{addr}/api/swap/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(swap["models"].as_array().unwrap().len(), 1);
+        assert_eq!(swap["models"][0]["id"], "loxi-edit-fp8");
+        assert_eq!(swap["default_resolution"], "480p_rt");
+
+        let tryon_run = client
+            .post(format!("http://{addr}/api/tryon/run"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tryon_run.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let swap_run = client
+            .post(format!("http://{addr}/api/swap/run"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(swap_run.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     // A subprocess with a real stdin/stdout handshake, but no CUDA or model load.

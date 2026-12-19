@@ -172,3 +172,131 @@ export async function testLlmModel(
   if (!res.ok) throw new Error(await res.text());
   return res.json();
 }
+
+export interface VideoEditModelOption {
+  id: string;
+  name: string;
+  available?: boolean;
+}
+
+export interface VideoEditMetrics {
+  gpu?: string;
+  engine?: string;
+  width?: number;
+  height?: number;
+  steady_fps?: number;
+  e2e_fps?: number;
+  mean_steady_ms?: number;
+  vram_used_gib?: number;
+  frames?: number;
+  total_s?: number;
+}
+
+export interface TryOnPreset {
+  id: string;
+  title_zh: string;
+  title_en: string;
+  tag: string;
+  prompt_en: string;
+  prompt_zh: string;
+  input_url: string;
+  garment_url: string;
+  cached_output_url: string | null;
+  cached_metrics: VideoEditMetrics | null;
+  has_cond?: boolean;
+}
+
+export interface TryOnStatus {
+  available: boolean;
+  busy: boolean;
+  engine_name: string;
+  models?: VideoEditModelOption[];
+  resolutions?: string[];
+  default_resolution?: string;
+  vsr_available?: boolean;
+  repo_url?: string;
+  hf_model_url?: string;
+  presets: TryOnPreset[];
+  last_metrics: VideoEditMetrics | null;
+}
+
+export interface SwapPreset {
+  id: string;
+  title_zh: string;
+  title_en: string;
+  tag: string;
+  input_url: string;
+  ref_url: string;
+  cached_outputs: Record<string, string>;
+  cached_metrics: Record<string, VideoEditMetrics>;
+}
+
+export interface SwapStatus {
+  available: boolean;
+  busy: boolean;
+  engine_name: string;
+  models?: VideoEditModelOption[];
+  resolutions?: string[];
+  default_resolution?: string;
+  vsr_available?: boolean;
+  repo_url?: string;
+  upstream_url?: string;
+  presets: SwapPreset[];
+  last_metrics: VideoEditMetrics | null;
+}
+
+export async function fetchTryOnStatus(baseEndpoint: string): Promise<TryOnStatus> {
+  const res = await fetch(buildApiUrl(baseEndpoint, "/api/tryon/status"));
+  if (!res.ok) throw new Error(`Try-On status HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function runTryOnJob(
+  baseEndpoint: string,
+  form: FormData,
+  signal?: AbortSignal
+): Promise<{
+  input_url: string;
+  garment_url: string;
+  output_url: string;
+  metrics: VideoEditMetrics;
+}> {
+  const res = await fetch(buildApiUrl(baseEndpoint, "/api/tryon/run"), {
+    method: "POST",
+    body: form,
+    signal,
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `Try-On HTTP ${res.status}`);
+  }
+  return res.json();
+}
+
+export async function fetchSwapStatus(baseEndpoint: string): Promise<SwapStatus> {
+  const res = await fetch(buildApiUrl(baseEndpoint, "/api/swap/status"));
+  if (!res.ok) throw new Error(`Swap status HTTP ${res.status}`);
+  return res.json();
+}
+
+export async function runSwapJob(
+  baseEndpoint: string,
+  form: FormData,
+  signal?: AbortSignal
+): Promise<{
+  input_url: string;
+  ref_url: string;
+  output_url: string;
+  metrics: VideoEditMetrics;
+}> {
+  const res = await fetch(buildApiUrl(baseEndpoint, "/api/swap/run"), {
+    method: "POST",
+    body: form,
+    signal,
+  });
+  if (!res.ok) {
+    const err = await res.text();
+    throw new Error(err || `Swap HTTP ${res.status}`);
+  }
+  return res.json();
+}
