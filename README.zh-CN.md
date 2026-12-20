@@ -5,7 +5,8 @@
 **本地视频生成 · S3 与 H3 语音数字人、WearAct 虚拟换衣、Loxi-Edit 角色替换**
 
 [![Product](https://img.shields.io/badge/官网-locraft.app%2Fzh--cn%2Flocavatar-087db7.svg)](https://locraft.app/zh-cn/locavatar/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)-blue.svg)](#windows-桌面应用)
+[![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-桌面应用)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -165,6 +166,58 @@ LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.
 ```
 
 打开[实时换人 · Loxi-Edit](http://127.0.0.1:8894/?mode=swap)，上传驱动视频和参考图，选择 **480×832（原生 480p · Light 24 通道）**即可使用与上面 CLI 相同的配置。网页默认档以 384×672 推理，再通过 CAS 放大到 480×832。
+
+---
+
+## Windows 桌面应用
+
+LocAvatar 现已正式支持 **Windows 10/11 (x64)** 原生桌面应用（`apps/desktop`，基于 **Tauri 2 + Rust + React**，零 Python 依赖即可运行完整本地语音链路与 Vidu S3 CUDA 实时推理），顶栏集成 **实时数字人（支持 Vidu S3 / SenseNova-Realita H3 切换）**、**实时换衣（WearAct-480p）** 与 **实时换人（Loxi-Edit）** 三大工作区，内置中英文即时切换、输入视频/摄像头预览、输出尺寸与 NanoVSR 超分选择，以及「设置 → 模型管理」内的断点续传下载与校验功能。
+
+### 界面预览（中文）
+
+| 实时数字人（Vidu S3 / Realita H3） | 实时换衣（WearAct-480p） | 实时换人（Loxi-Edit） |
+| :---: | :---: | :---: |
+| <img src="docs/images/desktop-win-avatar-zh.png" alt="Windows 桌面应用 - 实时数字人（中文）" width="320" /> | <img src="docs/images/desktop-win-tryon-zh.png" alt="Windows 桌面应用 - 实时换衣（中文）" width="320" /> | <img src="docs/images/desktop-win-swap-zh.png" alt="Windows 桌面应用 - 实时换人（中文）" width="320" /> |
+
+<details>
+<summary><strong>展开查看英文界面截图（Live Avatar / Live Try-On / Live Swap）</strong></summary>
+
+| Live Avatar (Vidu S3 / Realita H3) | Live Try-On (WearAct-480p) | Live Swap (Loxi-Edit) |
+| :---: | :---: | :---: |
+| <img src="docs/images/desktop-win-avatar-en.png" alt="Windows Desktop App - Live Avatar (EN)" width="320" /> | <img src="docs/images/desktop-win-tryon-en.png" alt="Windows Desktop App - Live Try-On (EN)" width="320" /> | <img src="docs/images/desktop-win-swap-en.png" alt="Windows Desktop App - Live Swap (EN)" width="320" /> |
+
+</details>
+
+### 启动 Windows App 所需条件
+
+| 类别 | 要求与说明 |
+| --- | --- |
+| **操作系统** | Windows 10 / Windows 11（64 位 x64），已安装 Microsoft WebView2 Runtime（Win10/11 通常已预装，NSIS 安装器内置离线包）与 Visual C++ x64 运行库。 |
+| **显卡与驱动** | 本地原生视频推理推荐 **NVIDIA RTX 4090（24 GB，`sm_89`）** 及以上显卡与最新官方 NVIDIA 驱动；无本地 NVIDIA 显卡时，也可使用纯文字/本地 MOSS 语音模式，或在「设置 → 引擎与服务」中直连远端 Linux GPU 服务。 |
+| **磁盘空间** | 核心模型（Vidu S3 Avatar Mini INT4 + MOSS-TTS）约需 **42.5 GB** 可用空间；可选下载 SenseVoice ASR + Silero VAD 约 242 MB；若需在「设置 → 模型管理」中额外下载 **SenseNova-Realita H3** 核心模型，需再预留约 **36 GB**。 |
+| **源码启动依赖** | 从源码运行 `npm run tauri dev` 需要：**Node.js 18+**（推荐 20/22）、**Rust / Cargo 1.77+**、**VS 2022 C++ Build Tools**（勾选「使用 C++ 的桌面开发」）；如需同时在本机编译/运行原生 CUDA 引擎（`build-win\bin\vidu_generate.exe`），还需 **CUDA Toolkit 12.4+**、**LibTorch 2.5.1+cu124**、**cuDNN 9**、**CMake 3.25+**、**Ninja** 与 **FFmpeg**。 |
+| **设备与可选能力** | 「文字」模式无需麦克风或外部 LLM 即可开箱对话；切换「语音」模式需麦克风并安装 SenseVoice + Silero VAD；实时换衣 / 实时换人支持本地上传视频或调用摄像头预览，推理执行需连接对应 `WearAct` / `Loxi-Edit` GPU 引擎服务。 |
+
+<details>
+<summary><strong>快速上手 — Windows 桌面应用启动方式（PowerShell）</strong></summary>
+
+```powershell
+# 1. 参考 docs/windows-nvidia-engine.md 编译本地 CUDA 引擎至 build-win\bin\
+#    (包含 vidu_generate.exe、vidu_worker.dll、vidu-tokenizer.exe)
+
+# 2. 注入 CUDA / LibTorch 运行库路径；如已有完整模型目录可通过 LOCAVATAR_MODEL_ROOT 复用避免重下
+$env:PATH = "D:\path\to\libtorch\lib;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin;$env:PATH"
+$env:LOCAVATAR_MODEL_ROOT = "D:\path\to\models\avatar-mini-int4"
+
+# 3. 安装前端依赖并启动 Windows 桌面端窗口
+cd apps\desktop
+npm install
+npm run tauri dev
+```
+
+如需构建可分发的 Windows NSIS 安装包，请参阅 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) 与 [apps/desktop/README.md](apps/desktop/README.md)。
+
+</details>
 
 ---
 
@@ -384,7 +437,7 @@ PORT=8894 apps/web/run-wearact-demo.sh
 | 平台 | 推理后端 | 当前状态 |
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA（`sm_75` / `sm_89` / `sm_120`） | **已支持**（Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit，CLI、Web Demo 与多卡） |
-| **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
+| **Windows** | NVIDIA CUDA（`sm_89`）/ 远端 GPU 桥接 | **已支持**（Windows x64 Tauri 2 桌面应用：原生 CUDA Vidu S3 实时推理、零 Python 语音链路、Realita H3 模型管理与切换、实时换衣 / 实时换人工作区与摄像头预览；详见 [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) 与 [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md)） |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
 ---
@@ -394,6 +447,7 @@ PORT=8894 apps/web/run-wearact-demo.sh
 - [docs/VIDU_S3.md](docs/VIDU_S3.md) — Vidu S3 模型下载、编译、CLI、多卡与 Web Demo 完整说明
 - [docs/H3_REALITA.md](docs/H3_REALITA.md) — SenseNova-Realita V1.0（H3）编译、Sol-24L/FAST8 VAE、CLI 与 Web Demo 完整说明
 - [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md) — RTX 4090（`sm_89`，24 GB）同步部署、三级异步 DMA 与 18 用例评测套件
+- [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) · [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) — Windows x64 原生 CUDA 引擎构建、桌面端运行与 NSIS 安装包说明
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md)
 
 ---

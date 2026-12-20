@@ -5,7 +5,8 @@
 **Local video generation · S3 and H3 voice avatars, WearAct virtual try-on and Loxi-Edit character swap**
 
 [![Product](https://img.shields.io/badge/Website-locraft.app%2Flocavatar-087db7.svg)](https://locraft.app/locavatar/)
-[![Platform](https://img.shields.io/badge/Platform-Linux%20(CUDA)-blue.svg)](docs/LINUX_NVIDIA.md)
+[![Platform](https://img.shields.io/badge/Platform-Linux%20%26%20Windows%20(CUDA)-blue.svg)](#windows-desktop-app)
+[![Windows](https://img.shields.io/badge/Windows-Supported-0078d4.svg)](#windows-desktop-app)
 [![Vidu S3](https://img.shields.io/badge/HF-vidu--s3--avatar--mini--int4-yellow.svg)](https://huggingface.co/locraftapp/vidu-s3-avatar-mini-int4)
 [![H3 Realtime](https://img.shields.io/badge/HF-h3--realtime-purple.svg)](https://huggingface.co/locraftapp/h3-realtime)
 [![WearAct-480p](https://img.shields.io/badge/HF-wearact--480p--fp8-10b981.svg)](https://huggingface.co/locraftapp/wearact-480p-fp8)
@@ -165,6 +166,58 @@ LOCAVATAR_PYTHON="$PWD/.venv/bin/python" apps/web/run-loxi-demo.sh --host 127.0.
 ```
 
 Open [Live Swap · Loxi-Edit](http://127.0.0.1:8894/?mode=swap), upload the driving video and target image, and select **480×832 (Native 480p · Light 24-ch)** to match the CLI. The default web preset renders at 384×672 and upscales to 480×832 with CAS.
+
+---
+
+## Windows Desktop App
+
+LocAvatar now natively supports **Windows 10/11 (x64)** via a dedicated desktop application (`apps/desktop`, built with **Tauri 2 + Rust + React**, zero Python required for the local speech stack and Vidu S3 CUDA inference). The top navigation integrates **Live Avatar** (with **Vidu S3 / SenseNova-Realita H3** model switching), **Live Try-On (`WearAct-480p`)**, and **Live Swap (`Loxi-Edit`)** — featuring instant **EN / ZH** localization, video upload & live webcam preview, output size & NanoVSR super-resolution selectors, and resumable SHA-256 verified model downloads inside **Settings → Models**.
+
+### Interface Showcase (English)
+
+| Live Avatar (Vidu S3 / Realita H3) | Live Try-On (WearAct-480p) | Live Swap (Loxi-Edit) |
+| :---: | :---: | :---: |
+| <img src="docs/images/desktop-win-avatar-en.png" alt="Windows Desktop App - Live Avatar (EN)" width="320" /> | <img src="docs/images/desktop-win-tryon-en.png" alt="Windows Desktop App - Live Try-On (EN)" width="320" /> | <img src="docs/images/desktop-win-swap-en.png" alt="Windows Desktop App - Live Swap (EN)" width="320" /> |
+
+<details>
+<summary><strong>View Chinese UI Screenshots (实时数字人 / 实时换衣 / 实时换人)</strong></summary>
+
+| 实时数字人（Vidu S3 / Realita H3） | 实时换衣（WearAct-480p） | 实时换人（Loxi-Edit） |
+| :---: | :---: | :---: |
+| <img src="docs/images/desktop-win-avatar-zh.png" alt="Windows Desktop App - Live Avatar (ZH)" width="320" /> | <img src="docs/images/desktop-win-tryon-zh.png" alt="Windows Desktop App - Live Try-On (ZH)" width="320" /> | <img src="docs/images/desktop-win-swap-zh.png" alt="Windows Desktop App - Live Swap (ZH)" width="320" /> |
+
+</details>
+
+### Prerequisites to Launch the Windows App
+
+| Category | Requirements & Notes |
+| --- | --- |
+| **Operating System** | Windows 10 / Windows 11 (64-bit x64) with Microsoft WebView2 Runtime (pre-installed on Win10/11; bundled offline in the NSIS installer) and Visual C++ x64 Redistributable. |
+| **GPU & Driver** | For local native CUDA inference, **NVIDIA RTX 4090 (24 GB, `sm_89`)** or newer with an up-to-date official NVIDIA driver is recommended. Without a local NVIDIA GPU, you can still run text/MOSS-TTS audio mode or point **Settings → Engine** to a remote Linux GPU server. |
+| **Disk Space** | Core bundle (Vidu S3 Avatar Mini INT4 + MOSS-TTS) requires **~42.5 GB** free space; optional SenseVoice ASR + Silero VAD requires ~242 MB; optional **SenseNova-Realita H3** core weights downloaded via **Settings → Models** require an additional **~36 GB**. |
+| **Dev Launch Toolchain** | Running from source (`npm run tauri dev`) requires **Node.js 18+** (LTS 20/22 recommended), **Rust / Cargo 1.77+**, and **Visual Studio 2022 C++ Build Tools** (*Desktop development with C++*). Building/running the local CUDA engine (`build-win\bin\vidu_generate.exe`) also requires **CUDA Toolkit 12.4+**, **LibTorch 2.5.1+cu124**, **cuDNN 9**, **CMake 3.25+**, **Ninja**, and **FFmpeg**. |
+| **Devices & Optional Services** | Text mode works out of the box without a microphone or external LLM (built-in replies + local MOSS-TTS). Voice mode requires a microphone plus SenseVoice + Silero VAD. Live Try-On & Live Swap support video file upload and webcam preview locally, and connect to a configured `WearAct` / `Loxi-Edit` GPU endpoint for rendering. |
+
+<details>
+<summary><strong>Quick Start — Launch Windows Desktop App (PowerShell)</strong></summary>
+
+```powershell
+# 1. Build the local Windows CUDA engine into build-win\bin\ (see docs/windows-nvidia-engine.md)
+#    Expected files: vidu_generate.exe, vidu_worker.dll, vidu-tokenizer.exe
+
+# 2. Add CUDA & LibTorch DLL paths; optionally point LOCAVATAR_MODEL_ROOT to an existing model cache
+$env:PATH = "D:\path\to\libtorch\lib;C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4\bin;$env:PATH"
+$env:LOCAVATAR_MODEL_ROOT = "D:\path\to\models\avatar-mini-int4"
+
+# 3. Install frontend dependencies and launch the Windows desktop window
+cd apps\desktop
+npm install
+npm run tauri dev
+```
+
+For building the Windows NSIS installer and runtime bundle, see [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) and [apps/desktop/README.md](apps/desktop/README.md).
+
+</details>
 
 ---
 
@@ -384,7 +437,7 @@ See [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) for FP8
 | Platform | Backend | Status |
 | --- | --- | --- |
 | **Linux** | NVIDIA CUDA (`sm_75` / `sm_89` / `sm_120`) | **Supported** (Vidu S3 + SenseNova-Realita H3 + WearAct-480p + Loxi-Edit, CLI, Web Demo & Multi-GPU) |
-| **Windows** | NVIDIA CUDA / AMD | *Coming Soon* |
+| **Windows** | NVIDIA CUDA (`sm_89`) / Remote GPU Bridge | **Supported** (Windows x64 Tauri 2 Desktop App: native CUDA Vidu S3 inference, zero-Python speech stack, Realita H3 model manager & switcher, Live Try-On / Live Swap workspaces with webcam preview; see [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) & [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md)) |
 | **macOS** | Apple Silicon (MLX) | *Coming Soon* |
 
 ---
@@ -394,6 +447,7 @@ See [engines/nvidia/wearact/README.md](engines/nvidia/wearact/README.md) for FP8
 - [docs/VIDU_S3.md](docs/VIDU_S3.md) — Vidu S3 download, build, CLI, multi-GPU, and Web Demo guide
 - [docs/H3_REALITA.md](docs/H3_REALITA.md) — SenseNova-Realita V1.0 (H3) build, Sol-24L/FAST8 VAE, CLI, and Web Demo guide
 - [docs/RTX4090_SYNC_AND_BENCHMARK.md](docs/RTX4090_SYNC_AND_BENCHMARK.md) — RTX 4090 (`sm_89`, 24 GB) sync, 3-tier DMA, and 18-case benchmark suite
+- [docs/windows-nvidia-engine.md](docs/windows-nvidia-engine.md) · [docs/windows-nvidia-installer.md](docs/windows-nvidia-installer.md) — Windows x64 native CUDA engine build, desktop runtime, and NSIS installer guide
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) · [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/LINUX_NVIDIA.md](docs/LINUX_NVIDIA.md)
 
 ---
