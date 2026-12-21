@@ -107,8 +107,8 @@ Options options(int argc, char** argv) {
         else if (key == "--cache-refiner-bf16") args.refiner_cache = 1;
         else if (key == "--cache-refiner-mxfp8") args.refiner_cache = 2;
         else if (key == "--cache-refiner-nvfp4") args.refiner_cache = 3;
-        else if (key == "--no-weight-cache") setenv("LOCAVATAR_WEIGHT_CACHE", "0", 1);
-        else if (key == "--weight-cache") setenv("LOCAVATAR_WEIGHT_CACHE", next().c_str(), 1);
+        else if (key == "--no-weight-cache") vidu::platform::set_env("LOCAVATAR_WEIGHT_CACHE", "0");
+        else if (key == "--weight-cache") vidu::platform::set_env("LOCAVATAR_WEIGHT_CACHE", next());
         else if (key == "--sage-attention") {
             const auto v = next();
             if (v == "none" || v == "0") args.sage_attention = 0;
